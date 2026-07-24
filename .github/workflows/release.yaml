@@ -11,7 +11,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: learnhouse/app
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   build:
@@ -52,6 +52,10 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             LEARNHOUSE_PUBLIC=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0
           cache-from: type=gha,scope=release-${{ steps.prep.outputs.platform_pair }}
           cache-to: type=gha,mode=max,scope=release-${{ steps.prep.outputs.platform_pair }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
@@ -102,7 +106,6 @@ jobs:
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           TAGS="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${VERSION}"
-          TAGS="${TAGS},${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
           echo "tags=${TAGS}" >> $GITHUB_OUTPUT
 
       - name: Create manifest list and push
@@ -197,7 +200,7 @@ jobs:
                 },
                 {
                   "name": "Docker",
-                  "value": "\`docker pull ghcr.io/learnhouse/app:${VERSION}\`",
+                  "value": "\`docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${VERSION}\`",
                   "inline": false
                 }
               ],
