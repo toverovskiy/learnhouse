@@ -116,6 +116,7 @@ function AIEditorSidePanel(props: AIEditorSidePanelProps) {
     blockEmbed: 'Embed',
     blockMathEquation: 'Math Equation',
     blockWebPreview: 'Web Preview',
+    blockExternalVideo: 'External Video',
     blockUser: 'User',
     blockMagic: 'Magic Block',
     scenarios: 'Scenarios',
@@ -135,7 +136,7 @@ function AIEditorSidePanel(props: AIEditorSidePanelProps) {
   // Block types that are "interesting" to highlight (not just paragraphs)
   const INTERESTING_BLOCK_TYPES = [
     'blockQuiz', 'blockImage', 'blockVideo', 'blockPDF', 'blockEmbed',
-    'blockMathEquation', 'blockWebPreview', 'blockUser', 'blockMagic',
+    'blockMathEquation', 'blockWebPreview', 'blockExternalVideo', 'blockUser', 'blockMagic',
     'scenarios', 'calloutInfo', 'calloutWarning', 'badge', 'button',
     'flipcard', 'codeBlock', 'blockquote', 'table', 'bulletList',
     'orderedList', 'heading',
@@ -338,6 +339,7 @@ function AIEditorSidePanel(props: AIEditorSidePanelProps) {
     'blockEmbed',
     'blockMathEquation',
     'blockWebPreview',
+    'blockExternalVideo',
     'blockUser',
     'blockMagic',
     'scenarios',

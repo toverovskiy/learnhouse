@@ -188,6 +188,17 @@ export const slashCommands: SlashCommandItem[] = [
     },
   },
   {
+    id: 'externalVideo',
+    title: 'External Video',
+    description: 'Link to a video with a custom cover',
+    icon: <Video size={18} />,
+    category: 'media',
+    keywords: ['external', 'video', 'link', 'cover', 'yandex', 'disk'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'blockExternalVideo' }).run()
+    },
+  },
+  {
     id: 'youtube',
     title: 'YouTube',
     description: 'Embed a YouTube video',

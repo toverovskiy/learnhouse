@@ -21,6 +21,7 @@ import TableHeader from '@tiptap/extension-table-header'
 import TableRow from '@tiptap/extension-table-row'
 import { getLinkExtension } from './EditorConf'
 import WebPreview from './Extensions/WebPreview/WebPreview'
+import ExternalVideo from './Extensions/ExternalVideo/ExternalVideo'
 import EmbedObjects from './Extensions/EmbedObjects/EmbedObjects'
 import Badges from './Extensions/Badges/Badges'
 import Buttons from './Extensions/Buttons/Buttons'
@@ -120,6 +121,10 @@ function EditorPreview({ content, activity }: EditorPreviewProps) {
       TableCell,
       getLinkExtension(),
       WebPreview.configure({
+        editable: false,
+        activity: activity,
+      }),
+      ExternalVideo.configure({
         editable: false,
         activity: activity,
       }),
