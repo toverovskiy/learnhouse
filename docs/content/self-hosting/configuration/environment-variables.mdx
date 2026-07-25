@@ -77,6 +77,7 @@ optional: the feature stays disabled or uses a runtime fallback when the variabl
 | `NEXT_PUBLIC_LEARNHOUSE_MEDIA_URL` | Base URL for direct media links. If unset, media URLs use the backend URL. | URL | unset, falls back to backend URL | Web |
 | `NEXT_PUBLIC_UNSPLASH_ACCESS_KEY` | Unsplash API access key for the in-editor Unsplash image picker (course thumbnails, board/community thumbnails, editor image blocks, and more). The picker still renders when unset, but Unsplash searches return nothing. | string | unset | Web, CLI |
 | `NEXT_PUBLIC_LEARNHOUSE_PLATFORM_URL` | Browser-safe platform base URL for upgrade and auth exchange flows. | URL | unset | Web |
+| `NEXT_PUBLIC_LEARNHOUSE_SOURCE_CODE_URL` | Public URL for the exact corresponding source of a modified deployment. When set to an HTTP(S) URL, the web app displays a persistent source-code offer. | URL | unset | Web |
 | `NEXT_PUBLIC_LEARNHOUSE_SENTRY_DSN` | Browser/server Sentry DSN for the web app. | URL | unset | Web |
 | `NEXT_PUBLIC_LEARNHOUSE_ENV` | Web Sentry environment label. | string | `dev` | Web |
 
@@ -192,6 +193,7 @@ NEXT_PUBLIC_LEARNHOUSE_DOMAIN=learn.example.com
 NEXT_PUBLIC_LEARNHOUSE_TOP_DOMAIN=example.com
 NEXT_PUBLIC_LEARNHOUSE_HTTPS=true
 NEXT_PUBLIC_LEARNHOUSE_DEFAULT_ORG=default
+NEXT_PUBLIC_LEARNHOUSE_SOURCE_CODE_URL=https://github.com/example/learnhouse/tree/v1.0.0
 
 # Backend
 LEARNHOUSE_SQL_CONNECTION_STRING=postgresql://learnhouse:change-me@db:5432/learnhouse
