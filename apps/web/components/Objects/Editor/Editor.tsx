@@ -42,6 +42,7 @@ import Link from 'next/link'
 import { getCourseThumbnailMediaDirectory } from '@services/media/media'
 import { getLinkExtension } from './EditorConf'
 import WebPreview from './Extensions/WebPreview/WebPreview'
+import ExternalVideo from './Extensions/ExternalVideo/ExternalVideo'
 
 // Lowlight — slim grammar set; see editorLowlight.ts
 import { lowlight } from './editorLowlight'
@@ -154,6 +155,8 @@ function Editor(props: EditorProps) {
     () => activityRef.current,
     [props.activity.activity_uuid]
   )
+  const orgUuid = props.org?.org_uuid
+  const courseUuidForBlocks = props.course?.course_uuid
 
   const extensions = React.useMemo(
     () => [
@@ -184,6 +187,12 @@ function Editor(props: EditorProps) {
       TableCell,
       getLinkExtension(),
       WebPreview.configure({ editable: true, activity: stableActivity }),
+      ExternalVideo.configure({
+        editable: true,
+        activity: stableActivity,
+        orgUuid,
+        courseUuid: courseUuidForBlocks,
+      }),
       Flipcard.configure({ editable: true, activity: stableActivity }),
       Scenarios.configure({ editable: true, activity: stableActivity }),
       CodePlayground.configure({ editable: true, activity: stableActivity }),
@@ -197,7 +206,7 @@ function Editor(props: EditorProps) {
       AIStreamingMark,
       AISelectionHighlight,
     ],
-    [stableActivity, currentPlan, getAccessToken]
+    [stableActivity, currentPlan, getAccessToken, orgUuid, courseUuidForBlocks]
   )
 
   React.useEffect(() => {

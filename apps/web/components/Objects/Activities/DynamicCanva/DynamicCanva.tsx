@@ -56,6 +56,7 @@ import { getLinkExtension } from '@components/Objects/Editor/EditorConf'
 import TableOfContents from './TableOfContents'
 import { CustomHeading } from './CustomHeadingExtenstion'
 import WebPreview from '@components/Objects/Editor/Extensions/WebPreview/WebPreview'
+import ExternalVideo from '@components/Objects/Editor/Extensions/ExternalVideo/ExternalVideo'
 import AICanvaToolkit from './AI/AICanvaToolkit'
 
 interface Editor {
@@ -175,6 +176,12 @@ function Canva(props: Editor) {
       WebPreview.configure({
         editable: true,
         activity: props.activity,
+      }),
+      ExternalVideo.configure({
+        editable: true,
+        activity: props.activity,
+        orgUuid: props.orgUuid,
+        courseUuid: props.courseUuid,
       }),
       Flipcard.configure({
         editable: false,

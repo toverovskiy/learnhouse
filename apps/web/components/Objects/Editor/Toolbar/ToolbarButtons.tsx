@@ -44,7 +44,7 @@ import lrnaiIcon from 'public/lrnai_icon.png'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { useTranslation } from 'react-i18next'
 
-export const ToolbarButtons = React.memo(({ editor, props }: any) => {
+export const ToolbarButtons = React.memo(function ToolbarButtons({ editor }: any) {
   const { t } = useTranslation()
   const [showTableMenu, setShowTableMenu] = React.useState(false)
   const [showListMenu, setShowListMenu] = React.useState(false)
@@ -123,7 +123,6 @@ export const ToolbarButtons = React.memo(({ editor, props }: any) => {
     const { from, to } = editor.state.selection
 
     if (editor.isActive('link')) {
-      const currentLink = editor.getAttributes('link')
       setShowLinkInput(true)
     } else {
       setShowLinkInput(true)
@@ -367,6 +366,23 @@ export const ToolbarButtons = React.memo(({ editor, props }: any) => {
           aria-label={t('editor.blocks.video')}
         >
           <VideoCamera size={15} weight="fill" />
+        </div>
+      </ToolTip>
+      <ToolTip content={t('editor.blocks.external_video')}>
+        <div
+          className="editor-tool-btn editor-tool-btn-media"
+          onClick={() =>
+            editor
+              .chain()
+              .focus()
+              .insertContent({
+                type: 'blockExternalVideo',
+              })
+              .run()
+          }
+          aria-label={t('editor.blocks.external_video')}
+        >
+          <Link size={15} weight="fill" />
         </div>
       </ToolTip>
       <ToolTip content="Audio">
