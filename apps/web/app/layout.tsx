@@ -1,6 +1,7 @@
 import '../styles/globals.css'
 import React from 'react'
 import Providers from '@components/Providers'
+import SourceCodeOffer from '@components/Objects/SourceCodeOffer'
 import { Wix_Madefor_Text } from 'next/font/google'
 
 const wixMadeforText = Wix_Madefor_Text({
@@ -31,6 +32,7 @@ export default function RootLayout({
           <main className="animate-fade-in">
             {children}
           </main>
+          <SourceCodeOffer />
         </Providers>
       </body>
     </html>
