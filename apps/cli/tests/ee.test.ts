@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { cli } from './helpers.js'
+import { FAKE_DOCKER } from './platform.js'
 import type { SetupConfig } from '../src/types.js'
 import {
   generateEeDockerCompose,
@@ -21,6 +22,10 @@ import {
 } from '../src/templates/ee.js'
 import { writeConfig } from '../src/services/config-store.js'
 import { quoteEnvValue } from '../src/utils/env-quote.js'
+
+// The CLI subprocess runs against a fake docker (prerequisite probes only;
+// everything here passes --no-start), so these tests need no Docker daemon.
+process.env.LEARNHOUSE_DOCKER_BIN = FAKE_DOCKER
 
 function baseEe(overrides: Partial<SetupConfig> = {}): SetupConfig {
   return {
@@ -48,7 +53,6 @@ function baseEe(overrides: Partial<SetupConfig> = {}): SetupConfig {
     emailEnabled: false,
     s3Enabled: false,
     googleOAuthEnabled: false,
-    unsplashEnabled: false,
     ...overrides,
   }
 }
@@ -83,9 +87,9 @@ describe('EE helpers', () => {
 describe('generateEeDockerCompose (single)', () => {
   const yml = generateEeDockerCompose(baseEe())
   it('uses the EE registry images', () => {
-    expect(yml).toContain('images.learnhouse.app/enterprise-backend:${EE_IMAGE_TAG:-prod}')
-    expect(yml).toContain('images.learnhouse.app/enterprise-frontend:${EE_IMAGE_TAG:-prod}')
-    expect(yml).toContain('images.learnhouse.app/enterprise-collab:${EE_IMAGE_TAG:-prod}')
+    expect(yml).toContain('container-images.learnhouse.app/enterprise-backend:${EE_IMAGE_TAG:-prod}')
+    expect(yml).toContain('container-images.learnhouse.app/enterprise-frontend:${EE_IMAGE_TAG:-prod}')
+    expect(yml).toContain('container-images.learnhouse.app/enterprise-collab:${EE_IMAGE_TAG:-prod}')
   })
   it('namespaces project by deploymentId', () => {
     expect(yml).toContain('name: learnhouse-abcd1234')
@@ -282,6 +286,13 @@ describe('setup --ci --edition enterprise (file generation)', () => {
     const r = cli(base('--tenancy sideways'))
     expect(r.exitCode).toBe(1)
     expect(r.stderr + r.stdout).toMatch(/tenancy/i)
+  })
+
+  it('refuses agency without --dns-provider (wildcard cert) unless --local-tls', () => {
+    const r = cli(base('--tenancy agency'))
+    expect(r.exitCode).toBe(1)
+    expect(r.stderr + r.stdout).toMatch(/--dns-provider/)
+    expect(fs.existsSync(path.join(dir, '.env'))).toBe(false)
   })
 
   it('rejects a reserved admin-email domain', () => {

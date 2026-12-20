@@ -1,37 +1,36 @@
 import { Metadata } from 'next'
-import { getOrganizationContextInfo } from '@services/organizations/orgs'
+import { getOrgOr404 } from '@/lib/org.server'
 import { getServerSession } from '@/lib/auth/server'
-import PlaygroundsClient from './playgrounds'
-import { getOrgPlaygrounds } from '@services/playgrounds/playgrounds'
+import PlaygroundsClient from '@ee/components/Plays/Pages/PlaysCatalogPage'
+import { getOrgPlaygrounds } from '@ee/services/plays/playgrounds'
 
 type PageParams = Promise<{ orgslug: string }>
 
 export async function generateMetadata({ params }: { params: PageParams }): Promise<Metadata> {
   const { orgslug } = await params
-  const org = await getOrganizationContextInfo(orgslug, { revalidate: 120, tags: ['organizations'] })
+  const org = await getOrgOr404(orgslug)
   return {
-    title: `Playgrounds — ${org?.name || 'Organization'}`,
-    description: `Interactive AI-generated experiences from ${org?.name || 'this organization'}`,
+    title: `Plays | ${org?.name || 'Organization'}`,
+    description: `Step-by-step interactive activities from ${org?.name || 'this organization'}`,
   }
 }
 
 export default async function PlaygroundsPage({ params }: { params: PageParams }) {
   const { orgslug } = await params
-  const session = await getServerSession()
+  const [session, org] = await Promise.all([
+    getServerSession(),
+    getOrgOr404(orgslug),
+  ])
   const access_token = session?.tokens?.access_token
-
-  const org = await getOrganizationContextInfo(orgslug, {
-    revalidate: 120,
-    tags: ['organizations'],
-  })
 
   let initialPlaygrounds: any[] = []
   try {
     if (org?.id) {
       initialPlaygrounds = await getOrgPlaygrounds(org.id, access_token ?? undefined)
     }
-  } catch (error) {
-    console.error('Error fetching playgrounds:', error)
+  } catch (error: any) {
+    // 401/403: not visible to this viewer; the catalog shows its empty state.
+    if (!(error?.status < 500)) console.error('Error fetching playgrounds:', error)
   }
 
   return (

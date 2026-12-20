@@ -2,7 +2,7 @@
 
 This proves that an uploaded image (the `AttachmentData` shape course planning produces) is
 converted by ``attachments_to_parts`` into a Pydantic AI part and actually consumed by a
-vision-capable model through the provider-agnostic ``generate`` — i.e. image *context* still
+vision-capable model through the provider-agnostic ``generate``, i.e. image *context* still
 works after the refactor.
 
 Scope note: PDFs (BinaryContent application/pdf) and YouTube (VideoUrl) are Gemini-specific
@@ -19,11 +19,11 @@ Run locally:
 import base64
 import io
 import os
-import socket
 from types import SimpleNamespace
 
 import pytest
 
+from src.tests.services._ollama import ollama_ready, skip_reason
 from src.services.ai.llm import attachments_to_parts
 from src.services.ai.llm import client as llm_client
 from src.services.ai.llm import provider as llm_provider
@@ -32,17 +32,11 @@ OLLAMA_HOST, OLLAMA_PORT = "localhost", 11434
 VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "moondream")
 
 
-def _ollama_running() -> bool:
-    try:
-        with socket.create_connection((OLLAMA_HOST, OLLAMA_PORT), timeout=0.5):
-            return True
-    except OSError:
-        return False
-
-
 pytestmark = [
     pytest.mark.ollama,
-    pytest.mark.skipif(not _ollama_running(), reason="Ollama not reachable on localhost:11434"),
+    pytest.mark.skipif(
+        not ollama_ready(VISION_MODEL), reason=skip_reason(VISION_MODEL)
+    ),
 ]
 
 

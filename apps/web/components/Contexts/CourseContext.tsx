@@ -2,6 +2,7 @@
 import { getCourseMetadata } from '@services/courses/courses'
 import React, { createContext, useContext, useEffect, useReducer, useMemo, useCallback, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { useTranslation } from 'react-i18next'
 import { queryKeys } from '@/lib/query/keys'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 
@@ -79,6 +80,9 @@ export type CourseAction =
   | { type: 'setCourseStructure'; payload: any }
   | { type: 'setCourseOrder'; payload: any }
   | { type: 'updateField'; payload: { field: string; value: any } } // New: granular field update
+  // Server-confirmed change (publish toggle, rename already saved): update the
+  // structure without marking anything unsaved.
+  | { type: 'patchStructure'; payload: Partial<any> }
   | { type: 'mergePendingChanges'; payload: Partial<any> } // New: merge pending changes
   | { type: 'setUnsyncedChanges'; payload: Partial<any> } // Immediate changes buffer
   | { type: 'clearUnsyncedChanges' }
@@ -99,7 +103,15 @@ export function CourseProvider({
   courseuuid,
   withUnpublishedActivities = false,
   initialCourseStructure,
+  // Shown instead of the children when the course is gone (404), for
+  // example deleted in another tab while this editor was open.
+  notFoundFallback,
+  // Learner pages: the content language list (useContentLanguage), so the
+  // structure (chapter/activity names) comes in the language being read.
+  // Editors never pass it and keep the source texts.
+  lang,
 }: any) {
+  const { t } = useTranslation()
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
   const lastServerDataRef = useRef<any>(null)
@@ -116,7 +128,7 @@ export function CourseProvider({
   // queryKeys.courses.meta so invalidations from save actions land correctly.
   const queryKey = withUnpublishedActivities
     ? ['course', cleanUuid, 'meta', 'withUnpublished']
-    : queryKeys.courses.meta(cleanUuid)
+    : queryKeys.courses.meta(cleanUuid, lang || undefined)
 
   const { data: courseStructureData, error } = useQuery({
     queryKey,
@@ -124,7 +136,7 @@ export function CourseProvider({
       cleanUuid,
       {},
       access_token,
-      withUnpublishedActivities ? { withUnpublishedActivities: true } : { slim: true }
+      withUnpublishedActivities ? { withUnpublishedActivities: true } : { slim: true, lang: lang || undefined }
     ),
     enabled: session?.status !== 'loading',
     staleTime: 60_000,
@@ -191,8 +203,11 @@ export function CourseProvider({
   // error (network, 500) we show a subtle inline message.
   if (error) {
     const status = (error as any)?.status
+    if (status === 404 && notFoundFallback) {
+      return <>{notFoundFallback}</>
+    }
     if (status === 403 || status === 404) {
-      // Still render the provider so children can call useCourse() without throwing —
+      // Still render the provider so children can call useCourse() without throwing;
       // they'll see isLoading:false and courseStructure as the stub, and the parent
       // page handles the access-denied redirect via useCourseRights.
       return (
@@ -203,10 +218,10 @@ export function CourseProvider({
         </CourseContext.Provider>
       )
     }
-    return <div className="p-4 text-center text-gray-500 text-sm">Failed to load course. Please refresh the page.</div>
+    return <div className="p-4 text-center text-gray-500 text-sm">{t('course.load_failed_refresh')}</div>
   }
 
-  // Always render the provider — consumers use state.isLoading to show skeletons.
+  // Always render the provider; consumers use state.isLoading to show skeletons.
   // Returning null here would unmount children before the context is provided,
   // causing useCourse() to throw "must be used within a CourseProvider".
   return (
@@ -262,7 +277,7 @@ export function useCourseFieldSync(componentId: string) {
     debounce.cancel(componentId)
   }, [componentId, debounce])
 
-  // Cleanup on unmount — flush (not cancel) so tab-switches don't drop edits
+  // Cleanup on unmount: flush (not cancel) so tab-switches don't drop edits
   // made during the 500ms debounce window. CourseProvider typically stays
   // mounted across tabs, so the dispatch still lands safely.
   useEffect(() => {
@@ -305,7 +320,13 @@ function courseReducer(state: CourseState, action: CourseAction): CourseState {
         isSaved: false,
       }
 
-    case 'mergePendingChanges':
+    case 'patchStructure':
+      return {
+        ...state,
+        courseStructure: { ...state.courseStructure, ...action.payload },
+      }
+
+    case 'mergePendingChanges': {
       // Merge new changes with existing pending changes and courseStructure
       const mergedStructure = {
         ...state.courseStructure,
@@ -320,6 +341,7 @@ function courseReducer(state: CourseState, action: CourseAction): CourseState {
           ...action.payload,
         },
       }
+    }
 
     case 'setUnsyncedChanges':
       return {

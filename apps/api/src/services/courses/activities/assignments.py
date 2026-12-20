@@ -4,6 +4,7 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta
+from typing import Optional, Sequence
 from uuid import uuid4
 
 try:
@@ -14,17 +15,20 @@ try:
 except Exception:  # pragma: no cover - fallback if the optional dep is absent
     _regex = None
 from fastapi import HTTPException, Request, UploadFile
+from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
 from src.db.courses.activities import Activity
+from src.db.courses.chapter_activities import ChapterActivity
 from src.db.courses.assignments import (
     Assignment,
     AssignmentCreate,
     AssignmentRead,
     AssignmentTask,
     AssignmentTaskCreate,
+    AssignmentTaskOrder,
     AssignmentTaskRead,
     AssignmentTaskSubmission,
     AssignmentTaskSubmissionCreate,
@@ -37,7 +41,9 @@ from src.db.courses.assignments import (
     AssignmentUserSubmissionCreate,
     AssignmentUserSubmissionRead,
     AssignmentUserSubmissionStatus,
+    AIGradingModeEnum,
     GradingTypeEnum,
+    SolutionRevealEnum,
 )
 from src.db.courses.courses import Course
 from src.db.organizations import Organization
@@ -49,15 +55,26 @@ from src.security.features_utils.usage import (
     decrease_feature_usage,
     increase_feature_usage,
 )
+from src.security.submission_file_access import submission_files_belong_to
 from src.security.rbac import (
     authorization_verify_based_on_roles,
     authorization_verify_api_token_permissions,
     check_resource_access,
     AccessAction,
 )
+from src.services.ai.rag.queue import index_activity
+from src.services.courses.activities.access import verify_activity_reader_access
 from src.services.courses.activities.uploads.sub_file import upload_submission_file
 from src.services.courses.activities.uploads.tasks_ref_files import (
     upload_reference_file,
+)
+from src.services.courses.activities.uploads.solution_files import (
+    upload_solution_file,
+)
+from src.services.courses.activities.quiz_modes import (
+    resolve_grading_mode,
+    resolve_response_type,
+    score_question,
 )
 from src.services.trail.trail import check_trail_presence
 from src.services.courses.certifications import (
@@ -69,7 +86,10 @@ from src.services.courses.certifications import (
 )
 from src.services.analytics.analytics import track
 from src.services.analytics import events as analytics_events
+from src.services.audit.audit import record_audit_event
+from src.db.user_audit_events import UserAuditEventType
 from src.services.webhooks.dispatch import dispatch_webhooks
+from src.core.ee_hooks import notify_ee_course_content_changed, notify_ee_learner_progress
 
 # Hard caps for regex answer-matching (defense-in-depth alongside the timeout).
 _REGEX_MAX_LEN = 1000
@@ -77,8 +97,13 @@ _REGEX_TIMEOUT_SECONDS = 0.5
 
 # Thousands-grouped numbers, used to disambiguate comma-as-thousands from
 # comma-as-decimal when parsing NUMBER_ANSWER submissions.
-_THOUSANDS_INT = re.compile(r"^\d{1,3}(,\d{3})+$")          # 1,000 / 1,000,000
-_THOUSANDS_DEC = re.compile(r"^\d{1,3}(,\d{3})+\.\d+$")     # 1,000.50
+# The optional sign matters: anchoring at ^\d meant a negative grouped number
+# ("-1,000") never matched here and fell through to the European-decimal branch,
+# where the comma became a decimal point and -1,000 parsed as -1.0, marking a
+# correct answer wrong. Negative correct values are authorable and the student
+# input is free text, so this was reachable.
+_THOUSANDS_INT = re.compile(r"^[+-]?\d{1,3}(,\d{3})+$")          # 1,000 / -1,000,000
+_THOUSANDS_DEC = re.compile(r"^[+-]?\d{1,3}(,\d{3})+\.\d+$")     # 1,000.50 / -1,000.50
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +143,12 @@ async def authorize_assignment_access(
     course_uuid: str,
     access_action: AccessAction,
     token_action: str | None = None,
+    activity_id: int | None = None,
 ) -> None:
     """Authorize an assignment operation for either a user session or an API token.
+
+    With ``activity_id`` a session READ also runs the activity reader gate
+    (published, paywall, locks): an assignment is activity content.
 
     Sessions keep the existing course-scoped RBAC (``check_resource_access``).
     API tokens are authorized against the single ``assignments`` rights bucket,
@@ -142,6 +171,14 @@ async def authorize_assignment_access(
         )
         return
     await check_resource_access(request, db_session, current_user, course_uuid, access_action)
+    if activity_id is not None and access_action == AccessAction.READ:
+        row = (await db_session.execute(
+            select(Activity, Course)
+            .join(Course, Course.id == Activity.course_id)  # type: ignore
+            .where(Activity.id == activity_id)
+        )).first()
+        if row:
+            await verify_activity_reader_access(request, row[0], row[1], current_user, db_session)
 
 
 async def _is_assignment_instructor(
@@ -207,14 +244,27 @@ def _strip_answer_key(contents, keep_answer_keys: bool = False):
     allowed to see which answers were right (``show_correct_answers``): the
     per-answer keys above are kept, but the CODE reference ``solution_code`` and
     hidden test-case I/O are STILL removed. Those are never appropriate to
-    expose to a student — revealing them would hand over the full solution and
+    expose to a student; revealing them would hand over the full solution and
     every hidden test, defeating the point of hidden tests entirely.
     """
     if not isinstance(contents, dict):
         return contents
     c = copy.deepcopy(contents)
 
-    # Always removed — even in reveal mode — because these expose the full
+    # Stamp the resolved quiz response mode onto this COPY before anything is
+    # removed. A question authored before `response_type` existed carries no
+    # mode, and the client can only infer one from the answer key, which is
+    # about to be stripped. Without this the learner would get radio semantics
+    # on every legacy select-all-that-apply question. Stored data is untouched;
+    # only the outgoing payload gains the field.
+    for q in c.get("questions") or []:
+        if not isinstance(q, dict) or "response_type" in q:
+            continue
+        options = q.get("options")
+        if isinstance(options, list) and options:
+            q["response_type"] = resolve_response_type(q)
+
+    # Always removed, even in reveal mode, because these expose the full
     # solution / hidden grader inputs rather than just "which answer was right".
     c.pop("solution_code", None)
     test_cases = c.get("test_cases")
@@ -232,12 +282,26 @@ def _strip_answer_key(contents, keep_answer_keys: bool = False):
     # keys so the correct answers can't be read before submitting.
     c.pop("correct_answers", None)
     c.pop("correct_value", None)
+    # `explanation` is reveal-gated content too: the authoring placeholder is
+    # "explain why the answer is correct", and both the SHORT_ANSWER and
+    # NUMBER_ANSWER student views render it only inside the reveal panel.
+    # Leaving it in leaked the answer in prose, readable straight from the
+    # tasks GET before submitting, and still visible while retries remain even
+    # though correct_value/correct_answers were withheld.
+    c.pop("explanation", None)
 
     questions = c.get("questions")
     if isinstance(questions, list):
         for q in questions:
             if not isinstance(q, dict):
                 continue
+            # NOTE: `response_type` (single vs multiple response) is deliberately
+            # NOT stripped. It is not an answer key (it says how many options
+            # may be picked, not which ones), and the learner's UI needs it to
+            # render radio vs checkbox semantics. Same for the task-level
+            # `grading_mode`. Removing either would silently drop every quiz
+            # back to the inferred mode, and the inference reads the answer key
+            # that was just stripped.
             for opt in q.get("options") or []:
                 if isinstance(opt, dict):
                     opt.pop("assigned_right_answer", None)
@@ -252,7 +316,7 @@ async def _student_may_see_answer_key(
     current_user, assignment, db_session: AsyncSession
 ) -> bool:
     """A student may see the answer key only after their own submission is GRADED
-    AND the teacher opted into ``show_correct_answers`` — the same gate the
+    AND the teacher opted into ``show_correct_answers``, the same gate the
     student UI uses to reveal answers. Everyone else (pre-grade, opt-out,
     anonymous) gets the key stripped."""
     if not getattr(assignment, "show_correct_answers", False):
@@ -270,7 +334,7 @@ async def _student_may_see_answer_key(
 
     # While the student can still retry, revealing the key is a trivial 100%
     # bypass: read the correct answers now, then hit "Try again" and resubmit
-    # them for full marks. Only reveal once no retry attempt remains — i.e.
+    # them for full marks. Only reveal once no retry attempt remains, i.e.
     # retries are disabled, or the attempt cap has been reached. This mirrors the
     # retry endpoint's own eligibility check (max_retries=0 means unlimited).
     if getattr(assignment, "allow_retries", False):
@@ -282,10 +346,139 @@ async def _student_may_see_answer_key(
     return True
 
 
+# Submission states that count as "the learner has handed their work in".
+# LATE is included: the work is in, it was just past the deadline.
+_HANDED_IN_STATUSES = (
+    AssignmentUserSubmissionStatus.SUBMITTED,
+    AssignmentUserSubmissionStatus.LATE,
+    AssignmentUserSubmissionStatus.GRADED,
+)
+
+
+async def _student_may_see_solution(
+    current_user, assignment, db_session: AsyncSession
+) -> bool:
+    """Whether this (non-instructor) reader has unlocked the model answer.
+
+    The reveal rule is the teacher's ``solution_reveal`` setting measured
+    against the reader's OWN submission:
+
+      NEVER          -> never.
+      ON_SUBMISSION  -> once their submission is handed in (SUBMITTED / LATE /
+                        GRADED). This is the formative case: turn the document
+                        in, get the corrige back immediately.
+      AFTER_GRADING  -> only once their submission is GRADED.
+
+    One extra guard on a *graded* assignment: while a retry attempt is still
+    available, handing over the corrige is a free 100% (read it, hit "Try
+    again", resubmit it). So we withhold it until no attempt remains, mirroring
+    ``_student_may_see_answer_key``. An ungraded (formative) assignment has no
+    score to game, so the retry guard does not apply there: seeing the worked
+    solution and trying again is exactly the intended loop.
+    """
+    reveal = getattr(assignment, "solution_reveal", None) or SolutionRevealEnum.NEVER
+    if reveal == SolutionRevealEnum.NEVER:
+        return False
+    if not isinstance(current_user, PublicUser):
+        return False
+
+    sub = (await db_session.execute(
+        select(AssignmentUserSubmission).where(
+            AssignmentUserSubmission.user_id == current_user.id,
+            AssignmentUserSubmission.assignment_id == assignment.id,
+        )
+    )).scalars().first()
+    if sub is None:
+        return False
+
+    if reveal == SolutionRevealEnum.AFTER_GRADING:
+        if sub.submission_status != AssignmentUserSubmissionStatus.GRADED:
+            return False
+    elif sub.submission_status not in _HANDED_IN_STATUSES:
+        return False
+
+    if not getattr(assignment, "ungraded", False) and getattr(
+        assignment, "allow_retries", False
+    ):
+        max_retries = int(getattr(assignment, "max_retries", 0) or 0)
+        attempt = int(getattr(sub, "attempt_number", 1) or 1)
+        retries_remain = (max_retries == 0) or (attempt < max_retries)
+        if retries_remain:
+            return False
+
+    return True
+
+
+async def _resolve_solution_visibility(
+    request: Request,
+    db_session: AsyncSession,
+    current_user,
+    course_uuid: str,
+    assignment: Assignment,
+) -> bool:
+    """Whether this reader may see the assignment's model answer.
+
+    Short-circuits when the assignment has no corrige at all, so every
+    assignment that never uses the feature (which is all of them until a
+    teacher opts in) pays neither the instructor-role lookup nor the
+    submission query on a read.
+    """
+    if not ((assignment.solution or "").strip() or assignment.solution_file):
+        return False
+    if await _is_assignment_instructor(request, current_user, course_uuid, db_session):
+        return True
+    return await _student_may_see_solution(current_user, assignment, db_session)
+
+
+def _apply_solution_visibility(
+    result: AssignmentRead, assignment: Assignment, *, unlocked: bool
+) -> AssignmentRead:
+    """Stamp the reveal flags on an outgoing AssignmentRead and, when the
+    reader has not unlocked it, strip the corrige from the payload.
+
+    The strip is what actually enforces the reveal; a client-side gate would
+    ship the solution to every learner in the assignment GET and lose the whole
+    point of the feature.
+    """
+    result.has_solution = bool(
+        (assignment.solution or "").strip() or assignment.solution_file
+    )
+    result.solution_unlocked = bool(unlocked)
+    if not unlocked:
+        result.solution = None
+        result.solution_file = None
+    return result
+
+
+async def _hide_ai_rubric(
+    request: Request,
+    db_session: AsyncSession,
+    current_user,
+    course_uuid: str,
+    assignment: Assignment,
+    result: AssignmentRead,
+    is_instructor: bool | None = None,
+) -> AssignmentRead:
+    """Blank the AI grading rubric for anyone who cannot grade.
+
+    The rubric says what earns points (and often quotes the expected answer),
+    so a learner reading it before submitting would know exactly what to
+    write. Skips the role lookup when there is no rubric to hide.
+    """
+    if not (assignment.ai_grading_instructions or assignment.ai_grading_task_instructions):
+        return result
+    if is_instructor is None:
+        is_instructor = await _is_assignment_instructor(request, current_user, course_uuid, db_session)
+    if not is_instructor:
+        result.ai_grading_instructions = None
+        result.ai_grading_task_instructions = None
+    return result
+
+
 ## > Grade computation
 
 # Default passing threshold as a percentage (0-100). Used for PASS_FAIL,
-# NUMERIC, and PERCENTAGE grading types — any type where the pass/fail line
+# NUMERIC, and PERCENTAGE grading types, i.e. any type where the pass/fail line
 # isn't implied by the display format itself.
 DEFAULT_PASSING_THRESHOLD_PERCENTAGE = 50.0
 
@@ -303,7 +496,7 @@ LETTER_PASSING_THRESHOLD_PERCENTAGE = 60.0
 ## to requiring human review until they're explicitly opted in here.
 
 # Tasks whose grade can be computed without teacher review. FILE_SUBMISSION
-# and OTHER are deliberately excluded — files need human eyes, and OTHER is
+# and OTHER are deliberately excluded: files need human eyes, and OTHER is
 # a legacy catch-all with no grading logic.
 AUTO_GRADABLE_TASK_TYPES = frozenset(
     {
@@ -430,11 +623,19 @@ def _grade_quiz_task(contents: dict, submission_data: dict, task_max: int) -> in
     """
     Grade a quiz task PER QUESTION (not per option).
 
-    A question is correct only when the student's selected option set exactly
-    matches the answer key: every option the student marked must equal that
-    option's ``assigned_right_answer`` (all correct options selected, no
-    incorrect option selected). The score is ``correct_questions /
-    total_questions * task_max``.
+    Under the default all-or-nothing grading mode a question is correct only
+    when the student's selected option set exactly matches the answer key:
+    every option the student marked must equal that option's
+    ``assigned_right_answer`` (all correct options selected, no incorrect
+    option selected).
+
+    Under ``contents["grading_mode"] == "partial_credit"`` a select-all-that-
+    apply question instead scores a fraction; see
+    ``quiz_modes.score_question``. Single-response questions score 1 or 0 under
+    either mode. The task score is
+    ``round(sum(question_scores) / total_questions * task_max)``, which reduces
+    to the old ``correct_questions / total_questions`` whenever every question
+    scores 0 or 1 (i.e. always, in all-or-nothing mode).
 
     Per-question is the only defensible model: the previous per-option scoring
     gave phantom credit for non-answers (a blank 4-option question still "matched"
@@ -458,8 +659,10 @@ def _grade_quiz_task(contents: dict, submission_data: dict, task_max: int) -> in
         if q_uuid and o_uuid:
             answer_by_key[(q_uuid, o_uuid)] = bool(sub.get("answer"))
 
+    grading_mode = resolve_grading_mode(contents)
+
     total_questions = 0
-    correct_questions = 0
+    earned_score = 0.0
     for question in questions:
         if not isinstance(question, dict):
             continue
@@ -469,7 +672,7 @@ def _grade_quiz_task(contents: dict, submission_data: dict, task_max: int) -> in
         # A question whose answer key marks NO option correct can't be auto-scored:
         # under exact-set matching a blank submission would "match" the all-false
         # key and score full credit for doing nothing (a real risk with
-        # AI-generated or misconfigured quizzes). Skip it entirely — it neither
+        # AI-generated or misconfigured quizzes). Skip it entirely: it neither
         # awards free credit nor unfairly penalizes the student.
         if not any(bool(o.get("assigned_right_answer")) for o in options):
             logger.warning(
@@ -479,20 +682,22 @@ def _grade_quiz_task(contents: dict, submission_data: dict, task_max: int) -> in
             continue
         total_questions += 1
         q_uuid = question.get("questionUUID")
-        question_correct = True
-        for option in options:
-            o_uuid = option.get("optionUUID")
-            expected = bool(option.get("assigned_right_answer"))
-            student_answer = answer_by_key.get((q_uuid, o_uuid), False)
-            if student_answer != expected:
-                question_correct = False
-                break
-        if question_correct:
-            correct_questions += 1
+        answers = [
+            (
+                bool(option.get("assigned_right_answer")),
+                answer_by_key.get((q_uuid, option.get("optionUUID")), False),
+            )
+            for option in options
+        ]
+        earned_score += score_question(
+            answers,
+            resolve_response_type(question),
+            grading_mode,
+        )
 
     if total_questions == 0 or task_max <= 0:
         return 0
-    return round(correct_questions / total_questions * task_max)
+    return round(earned_score / total_questions * task_max)
 
 
 def _grade_form_task(contents: dict, submission_data: dict, task_max: int) -> int:
@@ -549,7 +754,7 @@ def _grade_form_task(contents: dict, submission_data: dict, task_max: int) -> in
 def _normalize_code_output(s):
     """
     Normalization for Judge0 stdout comparison. Same logic as the client
-    and as the one-off version in code_execution.py — strips trailing
+    and as the one-off version in code_execution.py: strips trailing
     whitespace per line and drops trailing blank lines so ``print("x")``
     matches ``x`` and Windows line endings don't cause false failures.
     """
@@ -572,7 +777,7 @@ async def _grade_code_task_async(task, task_submission):
     - ``equal_weight`` (default): ``round(passed / total * max)``.
 
     Returns an int grade in [0, max_grade_value]. Returns ``None`` when the
-    grade can't be trusted — Judge0 isn't configured, or *any* test case
+    grade can't be trusted: Judge0 isn't configured, or *any* test case
     couldn't actually be executed (transport error, timeout, Judge0 internal
     error, or a submission still queued/processing). In that case the caller
     leaves the submission pending rather than finalizing a bogus 0, so a
@@ -591,7 +796,7 @@ async def _grade_code_task_async(task, task_submission):
         # Student hasn't written any code yet → zero, consistent with other types
         return 0
 
-    # Prefer the language_id the student actually submitted with — falls back
+    # Prefer the language_id the student actually submitted with; falls back
     # to the task's configured language if missing.
     language_id = submission_data.get("language_id") or contents.get("language_id")
     if language_id is None:
@@ -608,7 +813,7 @@ async def _grade_code_task_async(task, task_submission):
     try:
         judge0_cfg = _get_judge0_config()
     except HTTPException:
-        # Judge0 not configured — can't verify; leave the stored grade alone
+        # Judge0 not configured, so we can't verify; leave the stored grade alone
         logger.warning(
             "Judge0 not configured; skipping server-side CODE grading for task %s",
             getattr(task, "assignment_task_uuid", "?"),
@@ -635,7 +840,7 @@ async def _grade_code_task_async(task, task_submission):
                 "Judge0 call failed during CODE grading for task %s",
                 getattr(task, "assignment_task_uuid", "?"),
             )
-            # Could-not-execute — signalled as None (distinct from a real fail)
+            # Could-not-execute, signalled as None (distinct from a real fail)
             return (tc, None)
         status = r.get("status") or {}
         status_id = status.get("id")
@@ -680,9 +885,7 @@ async def _grade_code_task_async(task, task_submission):
             return 0
         return round(passed_weight / total_weight * task_max)
 
-    # equal_weight (default)
-    if total_count <= 0:
-        return 0
+    # equal_weight (default); an empty test list already returned 0 above
     return round(passed_count / total_count * task_max)
 
 
@@ -691,7 +894,7 @@ async def _server_verified_task_grade(task, task_submission):
     If this task type is in SERVER_VERIFIED_TASK_TYPES, re-compute its
     grade from the stored task contents + submission data and return it.
     Returns ``None`` for task types we don't verify, or when the CODE
-    grader can't reach Judge0 — the caller should fall back to
+    grader can't reach Judge0; the caller should fall back to
     ``task_submission.grade`` in both cases.
     """
     if task.assignment_type not in SERVER_VERIFIED_TASK_TYPES:
@@ -783,7 +986,7 @@ def _build_tasks_breakdown(
     path (``get_grade_assignment_submission``) so both sides always agree on
     the numbers. Each row includes the raw grade, the task's max, the
     percentage, and a ``passed`` flag computed against the assignment's
-    grading-type-aware passing threshold — that way the student's activity
+    grading-type-aware passing threshold. That way the student's activity
     view and the teacher's evaluate modal can render consistent pass/fail
     chips without each one re-deriving its own threshold.
     """
@@ -862,7 +1065,7 @@ def compute_assignment_grade(
         else (grading_type or "NUMERIC")
     )
 
-    # Mode-aware passing threshold — keeps `passed` aligned with the display.
+    # Mode-aware passing threshold; keeps `passed` aligned with the display.
     # A per-assignment override (0-100) wins when configured; None falls back to
     # the grading-type default so existing assignments are unchanged.
     if gt_value in ("ALPHABET", "GPA_SCALE"):
@@ -873,7 +1076,7 @@ def compute_assignment_grade(
         passing_threshold = max(0.0, min(float(pass_threshold_percentage), 100.0))
     passed = percentage >= passing_threshold
 
-    # Secondary formats — always available regardless of grading_type so the
+    # Secondary formats, always available regardless of grading_type so the
     # UI can render e.g. "B (85/100 · 85%)" without recomputing anything.
     letter_grade = _percentage_to_letter_grade(percentage)
     points_summary = f"{clamped_grade}/{clamped_max} pts"
@@ -948,7 +1151,7 @@ async def create_assignment(
     # Usage check
     await check_limits_with_usage("assignments", course.org_id, db_session)
 
-    # Validate the parent activity actually belongs to the authorized course —
+    # Validate the parent activity actually belongs to the authorized course.
     # RBAC only checked the course, so a client-supplied activity_id pointing at
     # another course/org would otherwise create a dangling/cross-course
     # assignment. chapter_id is derived from the activity's own row (not trusted
@@ -969,23 +1172,39 @@ async def create_assignment(
     # Create Assignment
     assignment = Assignment(**assignment_object.model_dump())
 
+    # Formative mode and auto-grading are contradictory: one says "never produce
+    # a grade", the other says "produce one on submit". Normalize here (rather
+    # than trusting the client to keep them consistent) so the submit path only
+    # ever has to check one flag.
+    if assignment.ungraded:
+        assignment.auto_grading = False
+
     assignment.assignment_uuid = str(f"assignment_{uuid4()}")
     assignment.creation_date = str(datetime.now())
     assignment.update_date = str(datetime.now())
     assignment.org_id = course.org_id
     assignment.course_id = course.id
     assignment.activity_id = parent_activity.id
+    parent_chapter_id = (await db_session.execute(
+        select(ChapterActivity.chapter_id).where(ChapterActivity.activity_id == parent_activity.id)
+    )).scalars().first()
+    if parent_chapter_id is not None:
+        assignment.chapter_id = parent_chapter_id
 
     # Insert Assignment in DB
     db_session.add(assignment)
     await db_session.commit()
     await db_session.refresh(assignment)
+    index_activity(assignment.activity_id)
 
     # Feature usage
     await increase_feature_usage("assignments", course.org_id, db_session)
 
-    # return assignment read
-    return AssignmentRead.model_validate(assignment)
+    # return assignment read. The caller passed the CREATE authorization above,
+    # so they are an instructor and the corrige is theirs to see.
+    return _apply_solution_visibility(
+        AssignmentRead.model_validate(assignment), assignment, unlocked=True
+    )
 
 
 async def read_assignment(
@@ -993,6 +1212,7 @@ async def read_assignment(
     assignment_uuid: str,
     current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
+    lang: Optional[str] = None,
 ):
     statement = (
         select(Assignment, Course.course_uuid, Activity.activity_uuid)
@@ -1010,12 +1230,33 @@ async def read_assignment(
 
     assignment, course_uuid, activity_uuid = row
 
-    await authorize_assignment_access(request, db_session, current_user, course_uuid, AccessAction.READ)
+    await authorize_assignment_access(
+        request, db_session, current_user, course_uuid, AccessAction.READ,
+        activity_id=assignment.activity_id,
+    )
 
     result = AssignmentRead.model_validate(assignment)
     result.course_uuid = course_uuid
     result.activity_uuid = activity_uuid
-    return result
+    await _localize_assignment(db_session, assignment, result, lang)
+    # The model answer is reveal-gated: an instructor always sees it, a learner
+    # only once their own submission has unlocked it.
+    unlocked = await _resolve_solution_visibility(
+        request, db_session, current_user, course_uuid, assignment
+    )
+    result = _apply_solution_visibility(result, assignment, unlocked=unlocked)
+    return await _hide_ai_rubric(request, db_session, current_user, course_uuid, assignment, result)
+
+
+async def _localize_assignment(db_session: AsyncSession, assignment: Assignment, result: AssignmentRead, lang: Optional[str]) -> None:
+    """Translated title/description (multilingual courses, published only)."""
+    if not lang:
+        return
+    from src.services.courses.translations.assignments import apply_to_assignment, published_assignment_extra
+
+    course = await db_session.get(Course, assignment.course_id)
+    extra = await published_assignment_extra(db_session, activity_id=assignment.activity_id, course=course, lang=lang)
+    apply_to_assignment(result, extra)
 
 
 async def read_assignment_from_activity_uuid(
@@ -1023,6 +1264,7 @@ async def read_assignment_from_activity_uuid(
     activity_uuid: str,
     current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
+    lang: Optional[str] = None,
 ):
     statement = (
         select(Assignment, Course.course_uuid, Activity.activity_uuid)
@@ -1040,12 +1282,22 @@ async def read_assignment_from_activity_uuid(
 
     assignment, course_uuid, activity_uuid_val = row
 
-    await authorize_assignment_access(request, db_session, current_user, course_uuid, AccessAction.READ)
+    await authorize_assignment_access(
+        request, db_session, current_user, course_uuid, AccessAction.READ,
+        activity_id=assignment.activity_id,
+    )
 
     result = AssignmentRead.model_validate(assignment)
     result.course_uuid = course_uuid
     result.activity_uuid = activity_uuid_val
-    return result
+    await _localize_assignment(db_session, assignment, result, lang)
+    # Same reveal gate as read_assignment: this is the endpoint the learner's
+    # activity page actually calls, so skipping it here would leak the corrige.
+    unlocked = await _resolve_solution_visibility(
+        request, db_session, current_user, course_uuid, assignment
+    )
+    result = _apply_solution_visibility(result, assignment, unlocked=unlocked)
+    return await _hide_ai_rubric(request, db_session, current_user, course_uuid, assignment, result)
 
 
 async def update_assignment(
@@ -1079,9 +1331,15 @@ async def update_assignment(
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
 
     # Update only the fields that were passed in. Non-None values are applied;
-    # additionally allow explicitly clearing pass_threshold_percentage back to
-    # NULL (the grading-type default) when the caller sent it as null — otherwise
-    # a set threshold could never be removed and would keep over-gating certs.
+    # a null is normally read as "not sent" rather than "clear this", because
+    # every optional field on AssignmentUpdate defaults to None.
+    #
+    # Two fields need to be genuinely clearable, so an explicit null empties
+    # them: pass_threshold_percentage back to NULL (the grading-type default),
+    # otherwise a set threshold could never be removed and would keep
+    # over-gating certificates; and due_date, so an assignment can be moved to
+    # a self-paced course and lose its deadline instead of keeping one the
+    # teacher can only ever push further out.
     #
     # The structural foreign keys are never reassigned here: RBAC above only
     # authorizes the assignment's *current* course, so honoring a client-supplied
@@ -1089,23 +1347,168 @@ async def update_assignment(
     # org/course. AssignmentUpdate no longer exposes them; this guard keeps the
     # invariant even if the model regains those fields later.
     IMMUTABLE_FIELDS = frozenset({"org_id", "course_id", "chapter_id", "activity_id"})
+    CLEARABLE_FIELDS = frozenset({"pass_threshold_percentage", "due_date"})
     provided = getattr(assignment_object, "model_fields_set", set())
     for var, value in vars(assignment_object).items():
         if var in IMMUTABLE_FIELDS:
             continue
         if value is not None:
             setattr(assignment, var, value)
-        elif var == "pass_threshold_percentage" and var in provided:
+        elif var in CLEARABLE_FIELDS and var in provided:
             setattr(assignment, var, None)
+    # Turning on formative mode turns auto-grading off; see create_assignment.
+    if assignment.ungraded:
+        assignment.auto_grading = False
+    # Publishing is one decision for the assignment and its activity. The
+    # dashboard used to flip them in two requests, and when the second failed
+    # a draft assignment stayed readable through its published activity.
+    if assignment_object.published is not None:
+        activity = (await db_session.execute(
+            select(Activity).where(Activity.id == assignment.activity_id)
+        )).scalars().first()
+        if activity:
+            activity.published = bool(assignment_object.published)
+            db_session.add(activity)
     assignment.update_date = str(datetime.now())
 
     # Insert Assignment in DB
     db_session.add(assignment)
     await db_session.commit()
     await db_session.refresh(assignment)
+    index_activity(assignment.activity_id)
+    # Title / due date changes follow to LMS gradebook columns (LTI).
+    notify_ee_course_content_changed(course.id)
 
-    # return assignment read
-    return AssignmentRead.model_validate(assignment)
+    # return assignment read. The caller passed the UPDATE authorization above,
+    # so they are an instructor and the corrige is theirs to see.
+    return _apply_solution_visibility(
+        AssignmentRead.model_validate(assignment), assignment, unlocked=True
+    )
+
+
+async def put_assignment_solution_file(
+    request: Request,
+    db_session: AsyncSession,
+    assignment_uuid: str,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    solution_file: UploadFile | None = None,
+):
+    """Attach (or replace) the assignment's model-answer document.
+
+    Mirrors ``put_assignment_task_reference_file`` but at the assignment level.
+    Instructor-only: the stored filename is the corrige, and handing it to a
+    learner before the reveal rule unlocks it would defeat the whole feature.
+    """
+    statement = select(Assignment).where(Assignment.assignment_uuid == assignment_uuid)
+    assignment = (await db_session.execute(statement)).scalars().first()
+
+    if not assignment:
+        raise HTTPException(
+            status_code=404,
+            detail="Assignment not found",
+        )
+
+    statement = select(Activity).where(Activity.id == assignment.activity_id)
+    activity = (await db_session.execute(statement)).scalars().first()
+
+    statement = select(Course).where(Course.id == assignment.course_id)
+    course = (await db_session.execute(statement)).scalars().first()
+
+    if not course:
+        raise HTTPException(
+            status_code=404,
+            detail="Course not found",
+        )
+
+    org_statement = select(Organization).where(Organization.id == course.org_id)
+    org = (await db_session.execute(org_statement)).scalars().first()
+
+    # RBAC check
+    await authorize_assignment_access(
+        request,
+        db_session,
+        current_user,
+        course.course_uuid,
+        AccessAction.UPDATE,
+        token_action="create",
+    )
+
+    if not (solution_file and solution_file.filename):
+        raise HTTPException(
+            status_code=400,
+            detail="No solution file provided",
+        )
+    if not (activity and org):
+        raise HTTPException(
+            status_code=404,
+            detail="Activity not found",
+        )
+
+    name_in_disk = await upload_solution_file(
+        solution_file,
+        activity.activity_uuid,
+        org.org_uuid,
+        course.course_uuid,
+        assignment.assignment_uuid,
+    )
+    assignment.solution_file = name_in_disk
+    assignment.update_date = str(datetime.now())
+
+    db_session.add(assignment)
+    await db_session.commit()
+    await db_session.refresh(assignment)
+    index_activity(assignment.activity_id)
+
+    return _apply_solution_visibility(
+        AssignmentRead.model_validate(assignment), assignment, unlocked=True
+    )
+
+
+async def delete_assignment_solution_file(
+    request: Request,
+    db_session: AsyncSession,
+    assignment_uuid: str,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+):
+    """Detach the model-answer document from the assignment.
+
+    Only the reference is dropped; the uploaded blob is left in place, matching
+    how task reference files behave when replaced.
+    """
+    statement = select(Assignment).where(Assignment.assignment_uuid == assignment_uuid)
+    assignment = (await db_session.execute(statement)).scalars().first()
+
+    if not assignment:
+        raise HTTPException(
+            status_code=404,
+            detail="Assignment not found",
+        )
+
+    statement = select(Course).where(Course.id == assignment.course_id)
+    course = (await db_session.execute(statement)).scalars().first()
+
+    if not course:
+        raise HTTPException(
+            status_code=404,
+            detail="Course not found",
+        )
+
+    # RBAC check
+    await authorize_assignment_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.UPDATE
+    )
+
+    assignment.solution_file = None
+    assignment.update_date = str(datetime.now())
+
+    db_session.add(assignment)
+    await db_session.commit()
+    await db_session.refresh(assignment)
+    index_activity(assignment.activity_id)
+
+    return _apply_solution_visibility(
+        AssignmentRead.model_validate(assignment), assignment, unlocked=True
+    )
 
 
 async def delete_assignment(
@@ -1141,8 +1544,11 @@ async def delete_assignment(
     await decrease_feature_usage("assignments", course.org_id, db_session)
 
     # Delete Assignment
+    activity_id = assignment.activity_id
     await db_session.delete(assignment)
     await db_session.commit()
+    index_activity(activity_id)
+    notify_ee_course_content_changed(course.id)
 
     return {"message": "Assignment deleted"}
 
@@ -1191,9 +1597,11 @@ async def delete_assignment_from_activity_uuid(
     await decrease_feature_usage("assignments", course.org_id, db_session)
 
     # Delete Assignment
+    activity_id = assignment.activity_id
     await db_session.delete(assignment)
 
     await db_session.commit()
+    index_activity(activity_id)
 
     return {"message": "Assignment deleted"}
 
@@ -1243,10 +1651,20 @@ async def create_assignment_task(
     assignment_task.assignment_id = assignment.id  # type: ignore
     assignment_task.course_id = assignment.course_id
 
+    # New tasks go to the end of the assignment
+    statement = select(
+        func.max(AssignmentTask.order), func.count(AssignmentTask.id)  # type: ignore
+    ).where(AssignmentTask.assignment_id == assignment.id)
+    max_order, task_count = (await db_session.execute(statement)).one()
+    assignment_task.order = (
+        max(max_order + 1, task_count) if max_order is not None else task_count
+    )
+
     # Insert Assignment Task in DB
     db_session.add(assignment_task)
     await db_session.commit()
     await db_session.refresh(assignment_task)
+    index_activity(assignment_task.activity_id)
 
     # return assignment task read
     return AssignmentTaskRead.model_validate(assignment_task)
@@ -1257,6 +1675,7 @@ async def read_assignment_tasks(
     assignment_uuid: str,
     current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
+    lang: Optional[str] = None,
 ):
     # Find assignment
     statement = select(Assignment).where(Assignment.assignment_uuid == assignment_uuid)
@@ -1278,15 +1697,19 @@ async def read_assignment_tasks(
             detail="Course not found",
         )
 
-    # Find assignments tasks for an assignment, most recently created first
+    # Find assignments tasks for an assignment, in the order set by the
+    # instructor (rows that predate ordering fall back to creation order)
     statement = (
         select(AssignmentTask)
         .where(AssignmentTask.assignment_id == assignment.id)
-        .order_by(AssignmentTask.creation_date.desc(), AssignmentTask.id.desc())
+        .order_by(AssignmentTask.order.asc().nulls_last(), AssignmentTask.id.asc())  # type: ignore
     )
 
     # RBAC check
-    await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await authorize_assignment_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.READ,
+        activity_id=assignment.activity_id,
+    )
 
     # Students must not receive the answer key in the task payload. Instructors
     # see everything; a reveal-eligible student (own submission GRADED +
@@ -1298,9 +1721,17 @@ async def read_assignment_tasks(
         and await _student_may_see_answer_key(current_user, assignment, db_session)
     )
 
+    extra = None
+    if lang:
+        from src.services.courses.translations.assignments import apply_to_task, published_assignment_extra
+
+        extra = await published_assignment_extra(db_session, activity_id=assignment.activity_id, course=course, lang=lang)
+
     result = []
     for assignment_task in (await db_session.execute(statement)).scalars().all():
         read = AssignmentTaskRead.model_validate(assignment_task)
+        if extra:
+            apply_to_task(read, extra)
         if not is_instructor:
             read.contents = _strip_answer_key(
                 read.contents, keep_answer_keys=reveal_to_student
@@ -1348,7 +1779,10 @@ async def read_assignment_task(
         )
 
     # RBAC check
-    await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await authorize_assignment_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.READ,
+        activity_id=assignment.activity_id,
+    )
 
     # Strip the answer key unless instructor. A reveal-eligible student sees the
     # per-answer keys but never the CODE solution or hidden tests (keep_answer_keys).
@@ -1433,6 +1867,7 @@ async def put_assignment_task_reference_file(
     db_session.add(assignment_task)
     await db_session.commit()
     await db_session.refresh(assignment_task)
+    index_activity(assignment_task.activity_id)
 
     # return assignment task read
     return AssignmentTaskRead.model_validate(assignment_task)
@@ -1486,8 +1921,12 @@ async def put_assignment_task_submission_file(
     org_statement = select(Organization).where(Organization.id == course.org_id)
     org = (await db_session.execute(org_statement)).scalars().first()
 
-    # RBAC check - only need read permission to submit files
-    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    # RBAC check - submitting needs the same access as reading the activity:
+    # course read plus the activity's own gate (drafts, paywall, locks).
+    if activity:
+        await verify_activity_reader_access(request, activity, course, current_user, db_session)
+    else:
+        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
 
     # Check if user is enrolled in the course
     if not await authorization_verify_based_on_roles(request, current_user.id, "read", course.course_uuid, db_session):
@@ -1517,6 +1956,7 @@ async def put_assignment_task_submission_file(
             course.course_uuid,
             assignment.assignment_uuid,
             assignment_task_uuid,
+            current_user.id,
         )
 
         return {"file_uuid": name_in_disk}
@@ -1564,6 +2004,17 @@ async def update_assignment_task(
     # RBAC check
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
 
+    # A change to how a task is scored (its type, its answer key/definition, or
+    # its max points) invalidates the grades already stored for it. The delete
+    # path re-grades for exactly this reason; an in-place edit is the same
+    # hazard, so detect a scoring-relevant change and re-grade the same way.
+    _SCORING_FIELDS = ("assignment_type", "contents", "max_grade_value")
+    scoring_changed = any(
+        getattr(assignment_task_object, f, None) is not None
+        and getattr(assignment_task_object, f) != getattr(assignment_task, f)
+        for f in _SCORING_FIELDS
+    )
+
     # Update only the fields that were passed in
     for var, value in vars(assignment_task_object).items():
         if value is not None:
@@ -1574,9 +2025,74 @@ async def update_assignment_task(
     db_session.add(assignment_task)
     await db_session.commit()
     await db_session.refresh(assignment_task)
+    index_activity(assignment_task.activity_id)
+
+    if scoring_changed:
+        await _regrade_graded_submissions(
+            assignment=assignment,
+            course=course,
+            db_session=db_session,
+            request=request,
+        )
 
     # return assignment task read
     return AssignmentTaskRead.model_validate(assignment_task)
+
+
+async def reorder_assignment_tasks(
+    request: Request,
+    assignment_uuid: str,
+    order_object: AssignmentTaskOrder,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    db_session: AsyncSession,
+):
+    # Check if assignment exists
+    statement = select(Assignment).where(Assignment.assignment_uuid == assignment_uuid)
+    assignment = (await db_session.execute(statement)).scalars().first()
+
+    if not assignment:
+        raise HTTPException(
+            status_code=404,
+            detail="Assignment not found",
+        )
+
+    # Check if course exists
+    statement = select(Course).where(Course.id == assignment.course_id)
+    course = (await db_session.execute(statement)).scalars().first()
+
+    if not course:
+        raise HTTPException(
+            status_code=404,
+            detail="Course not found",
+        )
+
+    # RBAC check
+    await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
+
+    statement = select(AssignmentTask).where(AssignmentTask.assignment_id == assignment.id)
+    tasks = (await db_session.execute(statement)).scalars().all()
+    tasks_by_uuid = {task.assignment_task_uuid: task for task in tasks}
+
+    # The payload must list every task of this assignment exactly once, so a
+    # stale client can't drop a task out of the order or pull in another
+    # assignment's task.
+    if (
+        len(order_object.task_uuids) != len(tasks_by_uuid)
+        or set(order_object.task_uuids) != set(tasks_by_uuid)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Task order must list every task of the assignment exactly once",
+        )
+
+    for position, task_uuid in enumerate(order_object.task_uuids):
+        task = tasks_by_uuid[task_uuid]
+        if task.order != position:
+            task.order = position
+            db_session.add(task)
+    await db_session.commit()
+
+    return await read_assignment_tasks(request, assignment_uuid, current_user, db_session)
 
 
 async def delete_assignment_task(
@@ -1621,10 +2137,113 @@ async def delete_assignment_task(
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.DELETE)
 
     # Delete Assignment Task
+    activity_id = assignment_task.activity_id
     await db_session.delete(assignment_task)
     await db_session.commit()
+    index_activity(activity_id)
+
+    # Already-graded learners keep a frozen `grade` that still includes the
+    # points from the task we just removed, while the denominator is recomputed
+    # live from the surviving tasks. That desync is real corruption: with
+    # 60 + 100 = 160 stored, deleting the 100-point task leaves the read path
+    # clamping to "100/100 · A" for someone who actually scored 60/60. Re-run
+    # the aggregate for every graded submission so both halves of the fraction
+    # come from the same task set. Certificate eligibility reads the same
+    # numbers, so leaving them stale could also mis-award a certificate.
+    await _regrade_graded_submissions(
+        assignment=assignment,
+        course=course,
+        db_session=db_session,
+        request=request,
+    )
 
     return {"message": "Assignment Task deleted"}
+
+
+async def _reconcile_certificate_after_grade_change(
+    request: Request | None,
+    user_id: int,
+    course: Course,
+    db_session: AsyncSession,
+) -> None:
+    """Bring a learner's certificate back in line with their current grades.
+
+    Recomputing a grade can flip a learner across the passing threshold. If they
+    no longer pass every gating assignment, a held certificate is revoked and the
+    enrollment status demoted; if they now pass and the course is otherwise
+    complete, a certificate is (re)issued. Best-effort: never abort the caller.
+    """
+    if not course.id:
+        return
+    try:
+        passed = await are_course_assignments_passed(user_id, course.id, db_session)
+        if not passed:
+            await revoke_user_certificate(
+                user_id, course.id, db_session, reason="regraded_below_threshold"
+            )
+            await sync_trailrun_status(user_id, course.id, db_session)
+        elif request is not None:
+            # Now passing: re-issue if the course is otherwise complete. Safe to
+            # call when a cert already exists (it no-ops on a duplicate).
+            await check_course_completion_and_create_certificate(
+                request, user_id, course.id, db_session
+            )
+    except Exception:
+        logger.exception(
+            "Failed to reconcile certificate for user %s on course %s after a grade change",
+            user_id,
+            course.id,
+        )
+
+
+async def _regrade_graded_submissions(
+    assignment: Assignment,
+    course: Course,
+    db_session: AsyncSession,
+    request: Request | None = None,
+) -> None:
+    """Recompute stored grades for every GRADED submission of ``assignment``.
+
+    Call after the task set changes, so the persisted numerator stops
+    disagreeing with the live denominator. Best-effort per learner: one
+    learner's failure must not abort the teacher's edit.
+
+    Recomputing can move a learner across the passing threshold, so each
+    regraded learner's certificate is reconciled: revoked if they now fail,
+    reissued if they now pass. Pass ``request`` to enable reissue.
+    """
+    graded = (await db_session.execute(
+        select(AssignmentUserSubmission).where(
+            AssignmentUserSubmission.assignment_id == assignment.id,
+            AssignmentUserSubmission.submission_status
+            == AssignmentUserSubmissionStatus.GRADED,
+        )
+    )).scalars().all()
+
+    for submission in graded:
+        if submission.user_id is None:
+            continue
+        try:
+            await _apply_grade_and_finalize(
+                assignment=assignment,
+                course=course,
+                user_id=submission.user_id,
+                assignment_user_submission=submission,
+                db_session=db_session,
+                overall_feedback=None,
+                auto_graded=True,
+                dispatch_webhook=False,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to recompute grade for user %s on assignment %s after a task change",
+                submission.user_id,
+                assignment.assignment_uuid,
+            )
+            continue
+        await _reconcile_certificate_after_grade_change(
+            request, submission.user_id, course, db_session
+        )
 
 
 ## > Assignments Tasks Submissions CRUD
@@ -1742,9 +2361,17 @@ async def handle_assignment_task_submission(
     # For non-instructors (session students AND token submit-on-behalf), the call
     # writes a learner ANSWER, never a grade.
     if not is_instructor:
+        # A learner can only hand in files they uploaded themselves
+        if not submission_files_belong_to(
+            assignment_task_submission_object.task_submission, submitter.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="You can only submit files you uploaded",
+            )
         if not is_token_submit:
             # Session students must be enrolled and within the deadline. A token
-            # acting for a learner is an authorized external writer — the custom
+            # acting for a learner is an authorized external writer; the custom
             # frontend owns enrollment/deadline, so those gates are skipped.
             if not await authorization_verify_based_on_roles(request, current_user.id, "read", course.course_uuid, db_session):
                 raise HTTPException(
@@ -1756,6 +2383,36 @@ async def handle_assignment_task_submission(
                 raise HTTPException(
                     status_code=403,
                     detail="Assignment deadline has passed",
+                )
+
+            # SECURITY: answers are frozen once the attempt has been handed in.
+            # Without this, a learner could keep PUTting task answers after
+            # SUBMITTED/GRADED. Combined with show_correct_answers (which hands
+            # the key over post-grade), they could replay the correct answers and
+            # any later re-grade, which re-derives every non-manually-graded task
+            # from the CURRENT stored answers, would score the tampered version.
+            # Editing an existing attempt in place is exactly what the retry flow
+            # exists to prevent; retry deletes the task rows first and re-opens
+            # the submission as PENDING.
+            existing_user_submission = (await db_session.execute(
+                select(AssignmentUserSubmission).where(
+                    AssignmentUserSubmission.user_id == current_user.id,
+                    AssignmentUserSubmission.assignment_id == assignment.id,
+                )
+            )).scalars().first()
+            if existing_user_submission is not None and (
+                existing_user_submission.submission_status
+                not in (
+                    AssignmentUserSubmissionStatus.PENDING,
+                    AssignmentUserSubmissionStatus.NOT_SUBMITTED,
+                )
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "This assignment has already been handed in. "
+                        "Use retry to attempt it again."
+                    ),
                 )
 
         # SECURITY: answer submissions cannot carry grades - only check if actual values are being set
@@ -1771,16 +2428,24 @@ async def handle_assignment_task_submission(
         assignment_task_submission_object.assignment_task_id = None
         assignment_task_submission_object.assignment_type = None
 
-        # Neither students nor tokens can flag a submission as manually graded —
+        # Neither students nor tokens can flag a submission as manually graded;
         # that's exclusively a teacher action. Also force-clear any prior flag so
         # a new answer invalidates the teacher's earlier manual grade and the
         # task re-enters the server-verified pool on the next grading pass.
         assignment_task_submission_object.manually_graded = False
 
         if not is_token_submit:
-            # Session students need READ on the course; the token was already
-            # authorized via assignments.create in _resolve_token_submission_user.
-            await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+            # Session students need READ on the course and on the activity
+            # itself (drafts, paywall, locks), like the assignment read; the
+            # token was already authorized via assignments.create in
+            # _resolve_token_submission_user.
+            activity = (await db_session.execute(
+                select(Activity).where(Activity.id == assignment.activity_id)
+            )).scalars().first()
+            if activity:
+                await verify_activity_reader_access(request, activity, course, current_user, db_session)
+            else:
+                await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
     else:
         # SECURITY: Instructors/admins need update permission to grade
         await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
@@ -1796,6 +2461,34 @@ async def handle_assignment_task_submission(
                 status_code=404,
                 detail="Assignment Task Submission not found",
             )
+    elif is_instructor and (
+        (assignment_task_submission_object.grade is not None
+         and assignment_task_submission_object.grade != 0)
+        or (assignment_task_submission_object.task_submission_grade_feedback is not None
+            and assignment_task_submission_object.task_submission_grade_feedback != "")
+    ):
+        # An instructor writing a GRADE without naming a target submission has
+        # nothing to grade. Falling through to the save-progress lookup below
+        # keyed the write on submitter.id (the TEACHER), so grading a task the
+        # learner never submitted created a phantom instructor-owned row (scored
+        # 0 by the create branch) while the UI reported success and the learner's
+        # grade never moved. There is no safe target to guess: fail loudly.
+        #
+        # An instructor who is also taking their own course saves ANSWERS through
+        # this same path with no uuid, and that must keep working. The quiz
+        # autosave sends grade=0 and feedback="" on every keystroke, so match the
+        # "actual value" test the student branch above uses (grade != 0, feedback
+        # != ""): a zeroed placeholder is a save, only a real grade or real
+        # feedback is a grading attempt. Every UI grading path always carries a
+        # target uuid and is handled by the branch above, so this stays a
+        # defense-in-depth guard, never the normal grade route.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Cannot grade this task: the learner has no submission for it. "
+                "A target submission is required to record a grade."
+            ),
+        )
     else:
         # Save-progress path: without an explicit UUID, update/create the
         # submitter's own submission for this task.
@@ -1836,6 +2529,9 @@ async def handle_assignment_task_submission(
         assignment_task_submission = AssignmentTaskSubmission(
             assignment_task_submission_uuid=assignment_task_submission_uuid or f"assignmenttasksubmission_{uuid4()}",
             task_submission=model_data["task_submission"],
+            # Safe to hardcode: this branch is now reachable only on the learner
+            # save-progress path (instructors without a target uuid are rejected
+            # above), and learner writes never carry a grade.
             grade=0,  # Always start with 0 for new submissions
             task_submission_grade_feedback="",  # Start with empty feedback
             assignment_task_id=int(assignment_task.id),  # type: ignore
@@ -1850,7 +2546,7 @@ async def handle_assignment_task_submission(
 
         # Insert Assignment Task Submission in DB. On a concurrent save race the
         # unique (user_id, assignment_task_id) constraint rejects the second
-        # INSERT — recover by turning it into an update of the existing row.
+        # INSERT; recover by turning it into an update of the existing row.
         db_session.add(assignment_task_submission)
         try:
             await db_session.commit()
@@ -1858,7 +2554,7 @@ async def handle_assignment_task_submission(
         except IntegrityError:  # pragma: no cover - concurrent-save race recovery
             # Backed by the unique (user_id, assignment_task_id) constraint
             # (verified in test_submission_uniqueness.py). Only fires under a real
-            # DB race, which the aiosqlite harness can't simulate — excluded from
+            # DB race, which the aiosqlite harness can't simulate, so it is excluded from
             # coverage; prod asyncpg recovers by turning the INSERT into an update.
             await db_session.rollback()
             existing = (await db_session.execute(
@@ -1985,8 +2681,8 @@ async def read_user_assignment_task_submissions_me_batch(
         )
         .where(AssignmentTask.assignment_id == assignment.id)
         # ASC ordering means that if legacy data has multiple submissions per
-        # (task,user) — handle_assignment_task_submission is upsert so this
-        # shouldn't happen in normal flow — the dict comprehension below
+        # (task,user), something the upsert in handle_assignment_task_submission
+        # should prevent in normal flow, the dict comprehension below
         # overwrites lower ids with higher ones, leaving the most recent
         # submission as the winning value.
         .order_by(AssignmentTaskSubmission.id.asc())  # type: ignore
@@ -2251,8 +2947,43 @@ async def delete_assignment_task_submission(
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.DELETE)
 
     # Delete Assignment Task Submission
+    deleted_user_id = assignment_task_submission.user_id
     await db_session.delete(assignment_task_submission)
     await db_session.commit()
+
+    # Removing one per-task answer changes the learner's aggregate for this
+    # assignment. If their overall submission was already GRADED, its stored
+    # grade (and any certificate that depended on it) is now stale. Recompute
+    # and reconcile, the same as when a whole task is deleted.
+    if deleted_user_id is not None:
+        graded_submission = (await db_session.execute(
+            select(AssignmentUserSubmission).where(
+                AssignmentUserSubmission.assignment_id == assignment.id,
+                AssignmentUserSubmission.user_id == deleted_user_id,
+                AssignmentUserSubmission.submission_status
+                == AssignmentUserSubmissionStatus.GRADED,
+            )
+        )).scalars().first()
+        if graded_submission is not None:
+            try:
+                await _apply_grade_and_finalize(
+                    assignment=assignment,
+                    course=course,
+                    user_id=deleted_user_id,
+                    assignment_user_submission=graded_submission,
+                    db_session=db_session,
+                    overall_feedback=None,
+                    auto_graded=True,
+                    dispatch_webhook=False,
+                )
+                await _reconcile_certificate_after_grade_change(
+                    request, deleted_user_id, course, db_session
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to recompute aggregate for user %s after deleting a task submission",
+                    deleted_user_id,
+                )
 
     return {"message": "Assignment Task Submission deleted"}
 
@@ -2298,9 +3029,15 @@ async def create_assignment_submission(
         is_token_submit = True
     else:
         _block_api_tokens(current_user)
+        if isinstance(current_user, AnonymousUser):
+            raise HTTPException(status_code=401, detail="Authentication required")
         submitter = current_user
-        # RBAC check
-        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+        # RBAC check, plus the activity gate: a submission on a paid or locked
+        # assignment counts towards completion and the certificate.
+        await authorize_assignment_access(
+            request, db_session, current_user, course.course_uuid, AccessAction.READ,
+            activity_id=assignment.activity_id,
+        )
         is_instructor = await authorization_verify_based_on_roles(
             request, current_user.id, "update", course.course_uuid, db_session
         )
@@ -2318,8 +3055,8 @@ async def create_assignment_submission(
     # NOT_SUBMITTED state means the learner previously hit "Try again":
     # retry_assignment_submission left the row in place so the attempt
     # counter survives, but cleared everything else. Treat that as a
-    # fresh-submission slot — flip status to SUBMITTED and reuse the row
-    # — instead of erroring out on the existing row.
+    # fresh-submission slot (flip status to SUBMITTED and reuse the row)
+    # instead of erroring out on the existing row.
     statement = select(AssignmentUserSubmission).where(
         AssignmentUserSubmission.assignment_id == assignment.id,
         AssignmentUserSubmission.user_id == submitter.id,
@@ -2342,7 +3079,7 @@ async def create_assignment_submission(
     # submission. On the retry path we keep the original
     # assignmentusersubmission_uuid so external systems that already store a
     # reference don't break. The creation_date IS refreshed to the time of
-    # this new attempt — the teacher's submissions list sorts by submitted-at
+    # this new attempt, because the teacher's submissions list sorts by submitted-at
     # and a stale original date would put a brand-new retry at the bottom
     # next to old submissions.
     if assignment_user_submission:
@@ -2368,6 +3105,7 @@ async def create_assignment_submission(
     # race and already created the row (unique (user_id, assignment_id)), recover
     # by adopting the existing row instead of erroring/duplicating.
     db_session.add(assignment_user_submission)
+    won_insert = True
     try:
         await db_session.commit()
     except IntegrityError:  # pragma: no cover - concurrent-submit race recovery
@@ -2376,6 +3114,10 @@ async def create_assignment_submission(
         # branch only fires under a genuine DB-level race, which the aiosqlite test
         # harness can't faithfully simulate (raises MissingGreenlet where prod
         # asyncpg recovers), so it is excluded from coverage.
+        # This request LOST the race: another concurrent submit already created
+        # the row and emitted the ASSIGNMENT_SUBMITTED analytics/webhook events,
+        # so this one must adopt the winner's row WITHOUT re-firing them.
+        won_insert = False
         await db_session.rollback()
         assignment_user_submission = (await db_session.execute(
             select(AssignmentUserSubmission).where(
@@ -2399,29 +3141,44 @@ async def create_assignment_submission(
             await db_session.commit()
 
     # Track assignment submission. attempt_number lets downstream consumers
-    # (analytics, webhooks) tell a retry resubmit from the original — without
-    # it, retries would silently double-count.
+    # (analytics, webhooks) tell a retry resubmit from the original; without
+    # it, retries would silently double-count. Skipped when this request lost
+    # the concurrent-submit race, so a duplicate submit fires the event once.
     submitted_attempt_number = int(assignment_user_submission.attempt_number or 1)
-    await track(
-        event_name=analytics_events.ASSIGNMENT_SUBMITTED,
-        org_id=course.org_id,
-        user_id=submitter.id,
-        properties={
-            "assignment_uuid": assignment_uuid,
-            "course_uuid": course.course_uuid,
-            "attempt_number": submitted_attempt_number,
-        },
-    )
-    await dispatch_webhooks(
-        event_name=analytics_events.ASSIGNMENT_SUBMITTED,
-        org_id=course.org_id,
-        data={
-            "user": {"user_uuid": submitter.user_uuid, "email": submitter.email, "username": submitter.username},
-            "assignment": {"assignment_uuid": assignment_uuid},
-            "course": {"course_uuid": course.course_uuid, "name": course.name},
-            "attempt_number": submitted_attempt_number,
-        },
-    )
+    if won_insert:
+        await track(
+            event_name=analytics_events.ASSIGNMENT_SUBMITTED,
+            org_id=course.org_id,
+            user_id=submitter.id,
+            properties={
+                "assignment_uuid": assignment_uuid,
+                "course_uuid": course.course_uuid,
+                "attempt": submitted_attempt_number,
+            },
+        )
+        # Durable audit row. Retries reset the live submission in place, so each
+        # attempt only survives permanently here.
+        await record_audit_event(
+            event_type=UserAuditEventType.ASSIGNMENT_SUBMITTED,
+            user_id=submitter.id,
+            org_id=course.org_id,
+            target_uuid=assignment_uuid,
+            metadata={
+                "course_uuid": course.course_uuid,
+                "course_name": course.name,
+                "attempt_number": submitted_attempt_number,
+            },
+        )
+        await dispatch_webhooks(
+            event_name=analytics_events.ASSIGNMENT_SUBMITTED,
+            org_id=course.org_id,
+            data={
+                "user": {"user_uuid": submitter.user_uuid, "email": submitter.email, "username": submitter.username},
+                "assignment": {"assignment_uuid": assignment_uuid},
+                "course": {"course_uuid": course.course_uuid, "name": course.name},
+                "attempt_number": submitted_attempt_number,
+            },
+        )
 
     # User (the learner the submission belongs to)
     statement = select(User).where(User.id == submitter.id)
@@ -2480,7 +3237,7 @@ async def create_assignment_submission(
     trailstep = (await db_session.execute(statement)).scalars().first()
 
     # Whether this submission is what completes the activity (a brand-new step,
-    # or a step that was incomplete — e.g. after a retry). Used below to fire
+    # or a step that was incomplete, e.g. after a retry). Used below to fire
     # COURSE_COMPLETED only on a genuine transition, never on a plain resubmit of
     # an already-complete activity.
     is_new_activity_completion = (trailstep is None) or (not trailstep.complete)
@@ -2503,7 +3260,7 @@ async def create_assignment_submission(
         await db_session.commit()
         await db_session.refresh(trailstep)
     else:
-        # Existing trail step — either from prior progress saves, or because
+        # Existing trail step, either from prior progress saves, or because
         # the student just hit "Try again" (the retry endpoint flipped it to
         # incomplete). Re-flip it to complete now that the assignment is
         # back in SUBMITTED state. The first-submission branch above sets
@@ -2515,7 +3272,7 @@ async def create_assignment_submission(
         await db_session.refresh(trailstep)
 
     # Auto-grading path: if the teacher enabled auto_grading on this assignment
-    # AND every task is in AUTO_GRADABLE_TASK_TYPES (explicit allow-list —
+    # AND every task is in AUTO_GRADABLE_TASK_TYPES (explicit allow-list;
     # FILE_SUBMISSION and OTHER are deliberately excluded), compute the grade
     # now and flip the submission to GRADED. The student's per-task submissions
     # already exist at this point because they were persisted as the student
@@ -2523,7 +3280,11 @@ async def create_assignment_submission(
     # shared grading helper. For SHORT_ANSWER and NUMBER_ANSWER, the helper
     # re-verifies the student's answer server-side so client-side tampering
     # is caught.
-    if assignment.auto_grading:
+    # A formative (ungraded) assignment never produces a grade, so it skips this
+    # block entirely and the row stays SUBMITTED. create/update_assignment
+    # already force auto_grading off alongside `ungraded`; this second check
+    # covers rows written by anything that bypassed them.
+    if assignment.auto_grading and not assignment.ungraded:
         tasks_statement = select(AssignmentTask).where(
             AssignmentTask.assignment_id == assignment.id
         )
@@ -2542,6 +3303,8 @@ async def create_assignment_submission(
                 db_session=db_session,
                 overall_feedback=None,
                 auto_graded=True,
+                # Reuse the list fetched just above for the auto-gradable check.
+                assignment_tasks=assignment_tasks,
             )
             # Ensure trailstep reflects completion (create_assignment_submission
             # above already created it with complete=True, but if one already
@@ -2551,15 +3314,45 @@ async def create_assignment_submission(
             db_session.add(trailstep)
             await db_session.commit()
 
+    # AI grading in AUTO mode: grade the hand-in in the background (a model
+    # call, a transcription for media) so the learner's submit returns now. It
+    # reserves the org's AI credits itself and leaves the submission SUBMITTED
+    # for a teacher when it cannot run. Skipped when the deterministic
+    # auto-grader above already finalized it.
+    if (
+        not assignment.ungraded
+        and assignment.ai_grading_mode == AIGradingModeEnum.AUTO
+        and assignment_user_submission.submission_status != AssignmentUserSubmissionStatus.GRADED
+    ):
+        from src.services.courses.activities.assignment_ai_grading import schedule_auto_ai_grading
+
+        schedule_auto_ai_grading(int(assignment.id), int(submitter.id))  # type: ignore[arg-type]
+    elif (
+        not assignment.ungraded
+        and assignment_user_submission.submission_status != AssignmentUserSubmissionStatus.GRADED
+    ):
+        # Waiting for a teacher: tell the course's graders.
+        from src.services.feature_notifications import notify_submission_to_grade
+
+        await notify_submission_to_grade(
+            db_session, assignment=assignment, course=course, activity=activity, learner_id=int(submitter.id)
+        )
+
     # Check if all activities in the course are completed and create certificate
     # if so. Wrapped defensively: the submission is already committed above, so a
     # certificate hiccup (race on a duplicate cert, transient DB error) must not
-    # 500 the request and make the student think their submission failed — they
+    # 500 the request and make the student think their submission failed; they
     # can always re-trigger the cert check on the next read/grade.
     if course and course.id and user and user.id:
+        # One completion check for the whole request. It answers both questions
+        # asked below (should a certificate be issued, and did THIS submission
+        # finish the course) and is threaded into the certificate helper so it
+        # doesn't re-run the same aggregates (nor let sync_trailrun_status run
+        # them a third time).
+        course_complete = await is_course_fully_completed(user.id, course.id, db_session)
         try:
             await check_course_completion_and_create_certificate(
-                request, user.id, course.id, db_session
+                request, user.id, course.id, db_session, is_complete=course_complete
             )
         except Exception:  # pragma: no cover - defensive: cert errors never fail submit
             logger.exception(
@@ -2576,7 +3369,7 @@ async def create_assignment_submission(
         # resubmit of an already-complete activity doesn't re-fire it.
         if is_new_activity_completion:
             try:
-                if await is_course_fully_completed(user.id, course.id, db_session):
+                if course_complete:
                     await track(
                         event_name=analytics_events.COURSE_COMPLETED,
                         org_id=course.org_id,
@@ -2607,6 +3400,10 @@ async def create_assignment_submission(
                 )
 
     # return assignment user submission read
+    # Last, so the trail step and any auto-grade above are committed before
+    # EE reads them (e.g. LTI reporting the submission to an LMS gradebook).
+    notify_ee_learner_progress(submitter.id, course.id)
+
     return AssignmentUserSubmissionRead.model_validate(assignment_user_submission)
 
 
@@ -2660,23 +3457,70 @@ async def read_assignment_submissions(
     # formatted display_grade (e.g. "A", "85/100") rather than just the raw
     # integer sum from AssignmentUserSubmission.grade. Without this the
     # submissions list shows "80" while the evaluate modal and the student's
-    # own view show "B" / "80/100" — three places, three formats.
+    # own view show "B" / "80/100": three places, three formats.
     tasks_statement = select(AssignmentTask).where(
         AssignmentTask.assignment_id == assignment.id
     )
     assignment_tasks = (await db_session.execute(tasks_statement)).scalars().all()
     max_grade = sum(int(t.max_grade_value or 0) for t in assignment_tasks)
 
+    submissions = (await db_session.execute(statement)).scalars().all()
+
+    # Per-task breakdown for the whole page in ONE query, keyed by (user, task).
+    # The analytics "task difficulty" chart reads grade_display.tasks, but this
+    # endpoint never populated it (only the single-submission endpoints did),
+    # so that chart rendered its empty state for every assignment ever shipped.
+    # Batched deliberately: a per-row query here would be N+1 over the page.
+    task_ids = [t.id for t in assignment_tasks if t.id is not None]
+    user_ids = [s.user_id for s in submissions if s.user_id is not None]
+    submissions_by_user_task: dict = {}
+    if task_ids and user_ids:
+        task_sub_rows = (await db_session.execute(
+            select(AssignmentTaskSubmission).where(
+                AssignmentTaskSubmission.assignment_task_id.in_(task_ids),  # type: ignore[attr-defined]
+                AssignmentTaskSubmission.user_id.in_(user_ids),  # type: ignore[attr-defined]
+            )
+        )).scalars().all()
+        for ts in task_sub_rows:
+            submissions_by_user_task.setdefault(ts.user_id, {})[ts.assignment_task_id] = ts
+
+    # Graders see where each learner's AI grade stands (draft waiting for
+    # review, applied, failed) in the list. Learners never get this field.
+    ai_status_by_user: dict = {}
+    if is_instructor and user_ids:
+        from src.db.courses.assignment_ai_grades import AssignmentAIGrade
+
+        for ai_row in (await db_session.execute(
+            select(AssignmentAIGrade).where(
+                AssignmentAIGrade.assignment_id == assignment.id,
+                AssignmentAIGrade.user_id.in_(user_ids),  # type: ignore[attr-defined]
+            )
+        )).scalars().all():
+            ai_status_by_user[ai_row.user_id] = (ai_row.status, int(ai_row.attempt_number or 1))
+
     results = []
-    for sub in (await db_session.execute(statement)).scalars().all():
+    for sub in submissions:
         row = AssignmentUserSubmissionRead.model_validate(sub).model_dump()
+        if is_instructor:
+            ai_status = ai_status_by_user.get(sub.user_id)
+            row["ai_grade_status"] = (
+                ai_status[0] if ai_status and ai_status[1] == int(sub.attempt_number or 1) else None
+            )
         if sub.submission_status == AssignmentUserSubmissionStatus.GRADED:
-            row["grade_display"] = compute_assignment_grade(
+            grade_display = compute_assignment_grade(
                 int(sub.grade or 0),
                 max_grade,
                 assignment.grading_type,
                 pass_threshold_percentage=assignment.pass_threshold_percentage,
             )
+            # Reuse the threshold compute_assignment_grade already resolved so
+            # the per-task `passed` flags agree with the overall verdict.
+            grade_display["tasks"] = _build_tasks_breakdown(
+                assignment_tasks,
+                submissions_by_user_task.get(sub.user_id, {}),
+                grade_display["passing_threshold"],
+            )
+            row["grade_display"] = grade_display
         else:
             row["grade_display"] = None
         results.append(row)
@@ -2811,7 +3655,7 @@ async def update_assignment_submission(
                 setattr(assignment_user_submission_object, protected_field, None)
 
     # The row's identity (which user, which assignment) is fixed by the lookup
-    # keys above — never let the request body reassign them. Left writable, an
+    # keys above; never let the request body reassign them. Left writable, an
     # instructor (or student) could reparent the submission onto another
     # assignment/org (assignment ids are global integers) or onto another user.
     for identity_field in ("user_id", "assignment_id"):
@@ -2828,6 +3672,7 @@ async def update_assignment_submission(
     db_session.add(assignment_user_submission)
     await db_session.commit()
     await db_session.refresh(assignment_user_submission)
+    notify_ee_learner_progress(assignment_user_submission.user_id, course.id)
 
     # return assignment user submission read
     return AssignmentUserSubmissionRead.model_validate(assignment_user_submission)
@@ -2878,7 +3723,7 @@ async def delete_assignment_submission(
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.DELETE)
 
     # Rejecting a submission means the student is no longer "done" with this
-    # activity — reset the TrailStep so the activity is no longer complete,
+    # activity: reset the TrailStep so the activity is no longer complete,
     # clear the teacher-verification flag, and drop any stored grade string.
     # Leave the per-task AssignmentTaskSubmission rows intact so the student
     # keeps the work they did and can edit + resubmit rather than starting
@@ -2897,10 +3742,12 @@ async def delete_assignment_submission(
 
     # Delete Assignment User Submission (so the student can create a new one)
     await db_session.delete(assignment_user_submission)
+    # An AI draft (or record) belongs to the attempt that was just rejected.
+    await _drop_ai_grade(db_session, assignment.id, user_id)
     await db_session.commit()
 
     # If a course certificate was already issued to this user (the activity was
-    # previously counted as complete and this was the final one), revoke it — the
+    # previously counted as complete and this was the final one), revoke it: the
     # student can't hold a certificate while a gating assignment is rejected. A
     # new certificate is re-issued automatically once the rework is accepted.
     # revoke_user_certificate emits a certificate_revoked event so consumers
@@ -2909,9 +3756,10 @@ async def delete_assignment_submission(
         await revoke_user_certificate(
             user_id, course.id, db_session, reason="assignment_rejected"
         )
-        # The activity is no longer complete — demote the enrollment status so
+        # The activity is no longer complete; demote the enrollment status so
         # analytics/enrollment stop reporting this learner as "completed".
         await sync_trailrun_status(user_id, course.id, db_session)
+        notify_ee_learner_progress(user_id, course.id)
 
     return {"message": "Assignment User Submission deleted"}
 
@@ -2965,7 +3813,7 @@ async def retry_assignment_submission(
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
 
     # Row-level lock on the user's submission so two concurrent retries can't
-    # both read attempt_number=N, pass the cap check, and increment to N+1 —
+    # both read attempt_number=N, pass the cap check, and increment to N+1,
     # which would let students sneak past max_retries on a double-click. The
     # lock is released on commit/rollback at the end of the function.
     # SQLite (used in tests) ignores FOR UPDATE and falls back to its own
@@ -2988,10 +3836,38 @@ async def retry_assignment_submission(
     # Only graded submissions are eligible to be retried. Retrying a row
     # that is still SUBMITTED would silently throw away the student's
     # pending work before the teacher even sees it.
-    if assignment_user_submission.submission_status != AssignmentUserSubmissionStatus.GRADED:
+    #
+    # A formative (ungraded) assignment is the exception: it is never GRADED, so
+    # requiring that status would make `allow_retries` unreachable there. Its
+    # submissions become retryable as soon as they are handed in, which is the
+    # point of a formative loop (read the corrige, try again).
+    retryable_statuses = (
+        _HANDED_IN_STATUSES
+        if assignment.ungraded
+        else (AssignmentUserSubmissionStatus.GRADED,)
+    )
+    if assignment_user_submission.submission_status not in retryable_statuses:
         raise HTTPException(
             status_code=400,
-            detail="Only graded submissions can be retried",
+            detail=(
+                "Only submitted assignments can be retried"
+                if assignment.ungraded
+                else "Only graded submissions can be retried"
+            ),
+        )
+
+    # Retry is destructive and irreversible: it deletes every task submission,
+    # zeroes the grade, reopens the trail step, revokes the certificate and
+    # demotes the enrollment. Past the deadline the student cannot resubmit
+    # (every write path 403s), so allowing it here destroyed graded work with no
+    # way back. Every other learner write is deadline-gated (file upload, task
+    # submission, submit-for-grading); this one was the sole gap.
+    if _is_assignment_past_due(assignment) and not await _is_assignment_instructor(
+        request, current_user, course.course_uuid, db_session
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Assignment deadline has passed",
         )
 
     # Enforce the attempt cap. max_retries=0 means unlimited; otherwise the
@@ -3021,6 +3897,8 @@ async def retry_assignment_submission(
         )).scalars().all()
         for ts in existing_submissions:
             await db_session.delete(ts)
+    # The AI draft/record graded the attempt that is being wiped.
+    await _drop_ai_grade(db_session, assignment.id, int(current_user.id))
 
     # Mark the activity incomplete again so the student's progress bar
     # reflects the in-flight retry rather than the (now stale) previous
@@ -3051,6 +3929,14 @@ async def retry_assignment_submission(
     await db_session.commit()
     await db_session.refresh(assignment_user_submission)
 
+    # Peer review: the wiped attempt can't be reviewed any more, so close the
+    # open review tasks pointing at it (submitted reviews stay as history).
+    from src.services.courses.activities.peer_review import close_superseded_reviews
+
+    await close_superseded_reviews(
+        db_session, assignment.id, int(current_user.id), assignment_user_submission.attempt_number
+    )
+
     # Revoke any course certificate previously issued. If this assignment was the
     # final activity, a new certificate is re-issued once the retry attempt is
     # graded and the course is again fully complete. Emits certificate_revoked.
@@ -3059,10 +3945,11 @@ async def retry_assignment_submission(
             int(current_user.id), course.id, db_session, reason="assignment_retried"
         )
 
-    # The activity is reset to incomplete for this attempt — demote the
+    # The activity is reset to incomplete for this attempt; demote the
     # enrollment status so a retrying learner isn't still counted as completed.
     if course.id:
         await sync_trailrun_status(int(current_user.id), course.id, db_session)
+        notify_ee_learner_progress(int(current_user.id), course.id)
 
     return {
         "message": "Assignment User Submission reset for retry",
@@ -3077,6 +3964,20 @@ async def retry_assignment_submission(
 ## > Assignments Submissions Grading
 
 
+async def _drop_ai_grade(db_session: AsyncSession, assignment_id, user_id) -> None:
+    """Delete a learner's AI grading row for an assignment (no commit)."""
+    from sqlalchemy import delete as sa_delete
+
+    from src.db.courses.assignment_ai_grades import AssignmentAIGrade
+
+    await db_session.execute(
+        sa_delete(AssignmentAIGrade).where(
+            AssignmentAIGrade.assignment_id == assignment_id,  # type: ignore[arg-type]
+            AssignmentAIGrade.user_id == user_id,  # type: ignore[arg-type]
+        )
+    )
+
+
 async def _apply_grade_and_finalize(
     assignment: Assignment,
     course: Course,
@@ -3085,6 +3986,10 @@ async def _apply_grade_and_finalize(
     db_session: AsyncSession,
     overall_feedback: str | None = None,
     auto_graded: bool = False,
+    dispatch_webhook: bool = True,
+    assignment_tasks: Sequence[AssignmentTask] | None = None,
+    notify_learner: bool | None = None,
+    grader_id: int | None = None,
 ) -> dict:
     """
     Core grading logic shared by manual and auto-grade flows. Computes the
@@ -3092,17 +3997,37 @@ async def _apply_grade_and_finalize(
     GRADED, dispatches the webhook, and returns the enriched grade dict
     (including per-task breakdown).
 
+    ``dispatch_webhook=False`` is for bulk recomputation (e.g. after a teacher
+    deletes a task) where the grade is being corrected rather than newly
+    awarded. Firing ``assignment_graded`` once per enrolled learner on an
+    admin edit would be a webhook storm, and integrations would read it as a
+    fresh grading event.
+
     IMPORTANT: This helper does NO permission checks. Callers must enforce
     access control before calling it. It exists so that both the teacher's
     manual grading endpoint (UPDATE permission) and the student's auto-grade
     path (READ permission, self-grading under teacher-configured auto_grading)
     can share one implementation.
+
+    Refuses to run on a formative (``ungraded``) assignment. The guard lives
+    here rather than only in the grading endpoint so every route into grading
+    (manual, auto, and the bulk regrade after a task edit) is covered by one
+    check, and a formative submission can never be flipped to GRADED.
     """
-    # Compute max_grade from the current task configuration
-    tasks_statement = select(AssignmentTask).where(
-        AssignmentTask.assignment_id == assignment.id
-    )
-    assignment_tasks = (await db_session.execute(tasks_statement)).scalars().all()
+    if assignment.ungraded:
+        raise HTTPException(
+            status_code=400,
+            detail="This assignment is ungraded (formative) and cannot be graded.",
+        )
+    # Compute max_grade from the current task configuration. The auto-grade
+    # path has already loaded this exact list to decide whether every task is
+    # auto-gradable, so it hands it over rather than paying for the same query
+    # twice inside one submit request.
+    if assignment_tasks is None:
+        tasks_statement = select(AssignmentTask).where(
+            AssignmentTask.assignment_id == assignment.id
+        )
+        assignment_tasks = (await db_session.execute(tasks_statement)).scalars().all()
     max_grade = 0
     for task in assignment_tasks:
         max_grade += int(task.max_grade_value or 0)
@@ -3125,14 +4050,14 @@ async def _apply_grade_and_finalize(
     # it so tampering is caught and future reads see the correct number.
     #
     # Tasks that a teacher has manually graded (``manually_graded``) are skipped
-    # so the deliberate override is not clobbered by the auto-grader — e.g. a
+    # so the deliberate override is not clobbered by the auto-grader, e.g. a
     # teacher awarding credit for a short-answer the exact matcher would mark
     # wrong. This is the per-task replacement for the old whole-pass
     # ``auto_graded`` gate: non-manual tasks are still re-verified even when a
     # teacher is grading the submission, while manual overrides always win.
     # When a CODE task can't be server-verified (Judge0 down/unconfigured), the
     # grader returns None. In that case we must NOT finalize an auto-graded
-    # submission — doing so would stamp a bogus 0 on a learner whose code may be
+    # submission; doing so would stamp a bogus 0 on a learner whose code may be
     # correct. We track it here and leave the submission SUBMITTED (pending) for
     # a later re-grade instead. Manual grading (auto_graded=False) is unaffected:
     # the teacher is deliberately grading, so we keep existing per-task grades.
@@ -3200,31 +4125,109 @@ async def _apply_grade_and_finalize(
     )
 
     # Persist the clamped raw grade + flip status to GRADED in a single commit
+    previous_grade = assignment_user_submission.grade
+    previous_status = getattr(assignment_user_submission.submission_status, "value", assignment_user_submission.submission_status)
     assignment_user_submission.grade = computed["grade"]
     assignment_user_submission.submission_status = AssignmentUserSubmissionStatus.GRADED
     db_session.add(assignment_user_submission)
     await db_session.commit()
     await db_session.refresh(assignment_user_submission)
+    from src.core.ee_hooks import audit_event
 
-    await dispatch_webhooks(
-        event_name="assignment_graded",
+    audit_event(
+        None, action="assignment.graded", org_id=course.org_id,
+        target_type="assignment", target_id=assignment.assignment_uuid, target_name=assignment.title,
+        changes={"grade": {
+            "from": previous_grade if previous_status == "GRADED" else None,
+            "to": computed["display_grade"] if computed.get("display_grade") is not None else computed["grade"],
+        }},
+        details={
+            "learner_id": user_id, "course_uuid": course.course_uuid, "course_name": course.name,
+            "passed": computed["passed"], "auto_graded": auto_graded,
+            "attempt_number": int(assignment_user_submission.attempt_number or 1),
+        },
+        via="system" if auto_graded else None,
+    )
+
+    # Durable audit row for the grade the STUDENT received. This is the single
+    # grading choke point (both manual and auto paths), and retries reset the
+    # live submission grade in place, so this permanent row is the only record
+    # that survives a resubmit. Always recorded, independent of webhook dispatch.
+    await record_audit_event(
+        event_type=UserAuditEventType.ASSIGNMENT_GRADED,
+        user_id=user_id,
         org_id=course.org_id,
-        data={
-            "user_id": user_id,
-            "assignment_uuid": assignment.assignment_uuid,
+        target_uuid=assignment.assignment_uuid,
+        metadata={
             "course_uuid": course.course_uuid,
+            "course_name": course.name,
             "grade": computed["grade"],
             "max_grade": computed["max_grade"],
             "percentage": computed["percentage"],
             "display_grade": computed["display_grade"],
             "letter_grade": computed["letter_grade"],
-            "points_summary": computed["points_summary"],
             "passed": computed["passed"],
-            "grading_type": computed["grading_type"],
-            "overall_feedback": computed["overall_feedback"],
+            "attempt_number": int(assignment_user_submission.attempt_number or 1),
             "auto_graded": auto_graded,
         },
     )
+
+    # Also on bulk regrades (no webhook): an LMS gradebook must follow.
+    notify_ee_learner_progress(user_id, course.id)
+
+    if dispatch_webhook:
+        await track(
+            event_name=analytics_events.ASSIGNMENT_GRADED,
+            org_id=course.org_id,
+            user_id=user_id,
+            properties={
+                "course_uuid": course.course_uuid,
+                "assignment_uuid": assignment.assignment_uuid,
+                "grade": computed["grade"],
+                "max_grade": computed["max_grade"],
+                "passed": computed["passed"],
+            },
+        )
+        # Quiz tasks are graded here, server-side, from the stored answers: one
+        # quiz_submitted per quiz the learner handed in with this attempt.
+        for row in computed["tasks"]:
+            if row["assignment_type"] == AssignmentTaskTypeEnum.QUIZ and row["submitted"]:
+                await track(
+                    event_name=analytics_events.QUIZ_SUBMITTED,
+                    org_id=course.org_id,
+                    user_id=user_id,
+                    properties={
+                        "course_uuid": course.course_uuid,
+                        "score": row["grade"],
+                        "max_score": row["max_grade"],
+                        "passed": row["passed"],
+                    },
+                )
+        await dispatch_webhooks(
+            event_name="assignment_graded",
+            org_id=course.org_id,
+            data={
+                "user_id": user_id,
+                "assignment_uuid": assignment.assignment_uuid,
+                "course_uuid": course.course_uuid,
+                "grade": computed["grade"],
+                "max_grade": computed["max_grade"],
+                "percentage": computed["percentage"],
+                "display_grade": computed["display_grade"],
+                "letter_grade": computed["letter_grade"],
+                "points_summary": computed["points_summary"],
+                "passed": computed["passed"],
+                "grading_type": computed["grading_type"],
+                "overall_feedback": computed["overall_feedback"],
+                "auto_graded": auto_graded,
+            },
+        )
+        # Inbox + push for the learner. An instant auto-grade on submit is
+        # shown on screen already, so by default only teacher grades notify.
+        if notify_learner if notify_learner is not None else not auto_graded:
+            from src.services.notifications.events import notify_assignment_graded
+
+            await notify_assignment_graded(db_session, user_id, assignment.id, computed, grader_id=grader_id)
 
     return computed
 
@@ -3273,6 +4276,23 @@ async def grade_assignment_submission(
             detail="Assignment User Submission not found",
         )
 
+    # A PENDING row is a retry in flight: the previous task submissions have
+    # been deleted and the learner has not handed anything in yet. Grading it
+    # sums an empty set, writes 0, flips the row to GRADED and fires the graded
+    # webhook, after which the learner's resubmit 400s (only PENDING /
+    # NOT_SUBMITTED are resubmittable), permanently at the retry cap. The retry
+    # path has the mirror guard ("Only graded submissions can be retried"); this
+    # side was missing it. The submissions list rendering PENDING as "Submitted"
+    # made hitting this easy.
+    if assignment_user_submission.submission_status in (
+        AssignmentUserSubmissionStatus.PENDING,
+        AssignmentUserSubmissionStatus.NOT_SUBMITTED,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="This learner has not handed in an attempt yet; nothing to grade.",
+        )
+
     computed = await _apply_grade_and_finalize(
         assignment=assignment,
         course=course,
@@ -3281,11 +4301,12 @@ async def grade_assignment_submission(
         db_session=db_session,
         overall_feedback=overall_feedback,
         auto_graded=False,
+        grader_id=current_user.id if isinstance(current_user, PublicUser) else None,
     )
 
     # Grading this submission may have made the course fully passed (e.g. the
     # teacher just graded the last outstanding assignment). The activities are
-    # already complete, so no other trigger would fire — re-run the certificate
+    # already complete, so no other trigger would fire; re-run the certificate
     # check here so a now-eligible learner is certified. No-ops when the course
     # has no certification, isn't complete, or an assignment still isn't passed.
     if course.id:
@@ -3294,7 +4315,7 @@ async def grade_assignment_submission(
                 request, user_id, course.id, db_session
             )
             # Conversely, a regrade DOWN below the pass threshold must pull a
-            # previously issued certificate — the create path only ever adds one,
+            # previously issued certificate; the create path only ever adds one,
             # so without this a learner keeps a valid certificate after failing a
             # gating assignment on re-grade. No-op when they still pass or hold none.
             if not await are_course_assignments_passed(user_id, course.id, db_session):
@@ -3339,6 +4360,15 @@ async def get_grade_assignment_submission(
 
     # RBAC check
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+
+    # A formative assignment has no grade to read. Returning a computed 0 here
+    # would hand every caller a "0/100, not passed" object for work that was
+    # never meant to be scored, and any UI rendering it would look like a fail.
+    if assignment.ungraded:
+        raise HTTPException(
+            status_code=400,
+            detail="This assignment is ungraded (formative) and has no grade.",
+        )
 
     # Ownership check: non-instructors may only read their own grade
     is_instructor = await _is_assignment_instructor(request, current_user, course.course_uuid, db_session)
@@ -3396,6 +4426,17 @@ async def get_grade_assignment_submission(
         assignment_tasks,
         task_submissions_by_task_id,
         grade_obj["passing_threshold"],
+    )
+    # Whether this grade came from AI grading (auto-applied or accepted by a
+    # teacher), so both the teacher and the learner see it marked as such.
+    from src.services.courses.activities.assignment_ai_grading import applied_ai_grade
+
+    applied = await applied_ai_grade(db_session, assignment.id, user_id, assignment_user_submission)
+    grade_obj["ai_graded"] = applied is not None
+    grade_obj["ai_scored_task_uuids"] = (
+        [t.get("assignment_task_uuid") for t in applied.tasks or [] if t.get("scored_by") == "ai"]
+        if applied is not None
+        else []
     )
     return grade_obj
 
@@ -3478,6 +4519,7 @@ async def mark_activity_as_done_for_user(
         await check_course_completion_and_create_certificate(
             request, user_id, course.id, db_session
         )
+        notify_ee_learner_progress(user_id, course.id)
 
     # return OK
     return {"message": "Activity marked as done for user"}
@@ -3499,12 +4541,105 @@ async def get_assignments_from_course(
             detail="Course not found",
         )
 
-    # Get Assignments
-    statement = select(Assignment).where(Assignment.course_id == course.id)
-    assignments = (await db_session.execute(statement)).scalars().all()
-
     # RBAC check
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
 
-    # return assignments read
-    return [AssignmentRead.model_validate(assignment) for assignment in assignments]
+    # Get Assignments. Unpublished (draft) assignments are instructor-only:
+    # `Assignment.published` was never consulted anywhere, so this endpoint
+    # enumerated every draft to anyone with course READ, and the tasks endpoint
+    # then handed over next week's exam questions. Answer keys are stripped
+    # separately, so this is unreleased-content exposure rather than key
+    # exposure, but the parent Activity's `published` flag is what hides drafts
+    # in navigation, and these direct endpoints bypassed it.
+    statement = select(Assignment).where(Assignment.course_id == course.id)
+    is_instructor = await _is_assignment_instructor(
+        request, current_user, course.course_uuid, db_session
+    )
+    if not is_instructor:
+        statement = statement.where(Assignment.published == True)  # noqa: E712
+    assignments = (await db_session.execute(statement)).scalars().all()
+
+    # Learners only get assignments whose activity they may open (drafts,
+    # chapter/activity locks, paywall), the same gate as the single read.
+    if not is_instructor:
+        activities = {
+            a.id: a for a in (await db_session.execute(
+                select(Activity).where(Activity.id.in_({x.activity_id for x in assignments}))  # type: ignore
+            )).scalars().all()
+        } if assignments else {}
+        readable = []
+        for assignment in assignments:
+            activity = activities.get(assignment.activity_id)
+            if activity is None:
+                continue
+            try:
+                await verify_activity_reader_access(request, activity, course, current_user, db_session)
+            except HTTPException:
+                continue
+            readable.append(assignment)
+        assignments = readable
+
+    # Instructors get a per-status submission tally on each row, from ONE
+    # grouped query for the whole course, so the dashboard list can show what
+    # needs grading without fetching every assignment's submissions (N+1).
+    counts_by_assignment: dict[int, dict[str, int]] = {}
+    # Parent activity uuids in one query, so list consumers can act on a row
+    # (e.g. publish the activity with the assignment) without a detail read.
+    activity_uuids: dict[int, str] = {}
+    if assignments:
+        activity_uuids = {
+            row[0]: row[1] for row in (await db_session.execute(
+                select(Activity.id, Activity.activity_uuid).where(
+                    Activity.id.in_({a.activity_id for a in assignments})  # type: ignore[attr-defined]
+                )
+            )).all()
+        }
+    if is_instructor and assignments:
+        rows = (await db_session.execute(
+            select(
+                AssignmentUserSubmission.assignment_id,
+                AssignmentUserSubmission.submission_status,
+                func.count(),
+            )
+            .where(AssignmentUserSubmission.assignment_id.in_([a.id for a in assignments]))  # type: ignore[attr-defined]
+            .group_by(
+                AssignmentUserSubmission.assignment_id,
+                AssignmentUserSubmission.submission_status,
+            )
+        )).all()
+        for assignment_id, status, count in rows:
+            key = status.value if hasattr(status, "value") else str(status)
+            counts_by_assignment.setdefault(assignment_id, {})[key] = int(count)
+
+    # The model answer is reveal-gated here exactly as on the single read: this
+    # list is reachable with plain course READ, so returning the raw rows would
+    # hand every learner the corrige of every assignment in the course.
+    results = []
+    for assignment in assignments:
+        has_solution = bool(
+            (assignment.solution or "").strip() or assignment.solution_file
+        )
+        unlocked = has_solution and (
+            is_instructor
+            or await _student_may_see_solution(current_user, assignment, db_session)
+        )
+        result = _apply_solution_visibility(
+            AssignmentRead.model_validate(assignment), assignment, unlocked=unlocked
+        )
+        result.course_uuid = course.course_uuid
+        result.activity_uuid = activity_uuids.get(assignment.activity_id)
+        if not is_instructor:
+            result.ai_grading_instructions = None
+            result.ai_grading_task_instructions = None
+        if is_instructor:
+            by_status = counts_by_assignment.get(assignment.id, {})
+            result.submission_counts = {
+                "total": sum(by_status.values()),
+                "to_grade": by_status.get("SUBMITTED", 0) + by_status.get("LATE", 0),
+                "graded": by_status.get("GRADED", 0),
+                "late": by_status.get("LATE", 0),
+                "pending": by_status.get("PENDING", 0),
+                "not_submitted": by_status.get("NOT_SUBMITTED", 0),
+            }
+        results.append(result)
+    return results

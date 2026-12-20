@@ -6,6 +6,7 @@ from fastapi.responses import StreamingResponse
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.ai.ai import (
+    track_ai_message,
     ai_send_activity_chat_message,
     ai_start_activity_chat_session,
     ai_start_activity_chat_session_stream,
@@ -15,7 +16,9 @@ from src.services.ai.editor import (
     editor_ai_start_chat_session_stream,
     editor_ai_send_message_stream,
 )
+from src.services.ai import metering
 from src.services.ai.base import ask_ai_stream, save_message_to_history, generate_follow_up_suggestions
+from src.services.ai.llm.errors import ai_error_message, log_ai_failure
 from src.services.ai.schemas.ai import (
     ActivityAIChatSessionResponse,
     SendActivityAIChatMessage,
@@ -27,7 +30,7 @@ from src.services.ai.schemas.editor import (
 )
 from src.core.events.database import get_db_session
 from src.db.users import PublicUser
-from src.security.auth import get_authenticated_user
+from src.security.auth import get_authenticated_user, resolve_acting_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,7 @@ async def api_ai_start_activity_chat_session(
         request, chat_session_object, current_user, db_session
     )
 
+
 @router.post(
     "/send/activity_chat_message",
     response_model=ActivityAIChatSessionResponse,
@@ -85,7 +89,16 @@ async def api_ai_send_activity_chat_message(
     )
 
 
-async def activity_chat_event_generator(
+async def activity_chat_event_generator(*args, meter=None, **kwargs):
+    """SSE for an activity chat stream, its model calls metered on ``meter``
+    (the follow-up suggestions included). After them a ``credits`` event says
+    what the turn charged; a stream that produced nothing is refunded."""
+    with metering.use_meter(meter):
+        async for frame in _activity_chat_frames(*args, meter=meter, **kwargs):
+            yield frame
+
+
+async def _activity_chat_frames(
     stream_generator,
     aichat_uuid: str,
     activity_uuid: str,
@@ -93,19 +106,22 @@ async def activity_chat_event_generator(
     ai_friendly_text: str,
     ai_model: str,
     org_id: int | None = None,
+    user_id: int | None = None,
+    course_uuid: str | None = None,
+    meter=None,
 ):
     """Convert async generator to SSE format with follow-up suggestions.
 
-    Credits are reserved by the caller before the stream is created. If the
-    stream dies before producing any model output (upstream error, client
-    disconnect, cancellation) we refund one credit so a flaky connection
+    Credits are reserved by the caller before the stream is created (``meter``).
+    If the stream dies before producing any model output (upstream error, client
+    disconnect, cancellation) the charge is refunded so a flaky connection
     doesn't silently drain the org's quota.
     """
     import asyncio
-    from src.security.features_utils.usage import refund_ai_credit
 
     full_response = ""
     stream_failed = False
+    history_saved = False
     try:
         # Send start event immediately so frontend knows we're ready
         yield f"data: {json.dumps({'type': 'start', 'aichat_uuid': aichat_uuid})}\n\n"
@@ -114,11 +130,21 @@ async def activity_chat_event_generator(
             full_response += chunk
             yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
 
-        # Save the message exchange to history
-        save_message_to_history(aichat_uuid, user_message, full_response)
+        # Save the message exchange to history (and who owns the session)
+        # before "done": the learner's next message must find this turn.
+        save_message_to_history(
+            aichat_uuid, user_message, full_response,
+            user_id=user_id, course_uuid=course_uuid, org_id=org_id,
+        )
+        history_saved = True
 
-        # Send done event immediately (without waiting for follow-ups)
+        # Send done event immediately (without waiting for analytics or follow-ups)
         yield f"data: {json.dumps({'type': 'done', 'aichat_uuid': aichat_uuid, 'activity_uuid': activity_uuid})}\n\n"
+
+        await track_ai_message(
+            org_id, user_id, "activity_chat", ai_model,
+            course_uuid=course_uuid, activity_uuid=activity_uuid,
+        )
 
         # Generate follow-up suggestions and send as separate event
         follow_ups = await generate_follow_up_suggestions(
@@ -131,24 +157,36 @@ async def activity_chat_event_generator(
         if follow_ups:
             yield f"data: {json.dumps({'type': 'follow_ups', 'follow_up_suggestions': follow_ups})}\n\n"
 
+        if meter is not None:
+            credits = await meter.settle(failed=not full_response)
+            yield f"data: {json.dumps({'type': 'credits', 'credits': credits})}\n\n"
+
     except asyncio.CancelledError:
         # Client disconnect / server shutdown. Do NOT force a refund here: if
         # the model already produced output the credit was legitimately spent.
         # The finally block still refunds when nothing was produced
         # (full_response empty), so a disconnect *after* a full response can't
         # be abused to get free AI. Re-raise so Starlette observes the cancel.
+        # A learner who stops an answer keeps the part they saw, so their next
+        # question ("go on", "explain that") still has it as context.
+        if full_response and not history_saved:
+            save_message_to_history(
+                aichat_uuid, user_message, full_response,
+                user_id=user_id, course_uuid=course_uuid, org_id=org_id,
+            )
         raise
-    except Exception:
+    except Exception as e:
         stream_failed = True
-        logger.exception("Error in activity_chat_event_generator")
-        yield f"data: {json.dumps({'type': 'error', 'message': 'An internal error occurred while processing the AI chat request.'})}\n\n"
+        log_ai_failure(logger, e, "Error in activity_chat_event_generator")
+        message = ai_error_message(e, "An internal error occurred while processing the AI chat request.")
+        yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
     finally:
-        # Refund credit if the model produced nothing useful.
-        if org_id is not None and (stream_failed or not full_response):
+        # Settle what is left: refunded if the model produced nothing useful.
+        if meter is not None and not meter.settled:
             try:
-                refund_ai_credit(org_id, 1)
+                await meter.settle(failed=stream_failed or not full_response)
             except Exception:
-                logger.debug("AI credit refund failed", exc_info=True)
+                logger.debug("AI credit settlement failed", exc_info=True)
 
 
 @router.post(
@@ -188,16 +226,24 @@ async def api_ai_start_activity_chat_session_stream(
         context["ai_model"],
     )
 
+    body = activity_chat_event_generator(
+        stream,
+        context["chat_session"]["aichat_uuid"],
+        context["activity"].activity_uuid,
+        context["user_message"],
+        context["ai_friendly_text"],
+        context["ai_model"],
+        org_id=getattr(context.get("course", None), "org_id", None),
+        user_id=resolve_acting_user_id(current_user),
+        meter=context.get("meter"),
+        course_uuid=getattr(context.get("course", None), "course_uuid", None),
+    )
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        activity_chat_event_generator(
-            stream,
-            context["chat_session"]["aichat_uuid"],
-            context["activity"].activity_uuid,
-            context["user_message"],
-            context["ai_friendly_text"],
-            context["ai_model"],
-            org_id=getattr(context.get("course", None), "org_id", None),
-        ),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -244,16 +290,24 @@ async def api_ai_send_activity_chat_message_stream(
         context["ai_model"],
     )
 
+    body = activity_chat_event_generator(
+        stream,
+        context["chat_session"]["aichat_uuid"],
+        context["activity"].activity_uuid,
+        context["user_message"],
+        context["ai_friendly_text"],
+        context["ai_model"],
+        org_id=getattr(context.get("course", None), "org_id", None),
+        user_id=resolve_acting_user_id(current_user),
+        meter=context.get("meter"),
+        course_uuid=getattr(context.get("course", None), "course_uuid", None),
+    )
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        activity_chat_event_generator(
-            stream,
-            context["chat_session"]["aichat_uuid"],
-            context["activity"].activity_uuid,
-            context["user_message"],
-            context["ai_friendly_text"],
-            context["ai_model"],
-            org_id=getattr(context.get("course", None), "org_id", None),
-        ),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -268,14 +322,19 @@ async def api_ai_send_activity_chat_message_stream(
 # ============================================================================
 
 # Content modification markers
-CONTENT_START_MARKER = "<<<CONTENT>>>"
-CONTENT_END_MARKER = "<<<END_CONTENT>>>"
+from src.services.ai.schemas.editor import CONTENT_END_MARKER, CONTENT_START_MARKER  # noqa: E402
 
 import asyncio  # noqa: E402
-from src.security.features_utils.usage import refund_ai_credit  # noqa: E402
 
 
-async def editor_chat_event_generator(
+async def editor_chat_event_generator(*args, meter=None, **kwargs):
+    """SSE for an editor AI stream, metered on ``meter`` (see activity chat)."""
+    with metering.use_meter(meter):
+        async for frame in _editor_chat_frames(*args, meter=meter, **kwargs):
+            yield frame
+
+
+async def _editor_chat_frames(
     stream_generator,
     aichat_uuid: str,
     activity_uuid: str,
@@ -283,6 +342,8 @@ async def editor_chat_event_generator(
     ai_friendly_text: str,
     ai_model: str,
     org_id: int | None = None,
+    user_id: int | None = None,
+    meter=None,
 ):
     """
     Convert async generator to SSE format for editor AI chat.
@@ -389,22 +450,25 @@ async def editor_chat_event_generator(
             else:
                 yield f"data: {json.dumps({'type': 'chat_chunk', 'content': buffer})}\n\n"
 
-        # Save the message exchange to history
-        save_message_to_history(aichat_uuid, user_message, full_response)
+        # Save the message exchange to history (and who owns the session, so
+        # a follow-up turn can only continue the caller's own session)
+        save_message_to_history(
+            aichat_uuid, user_message, full_response,
+            user_id=user_id, org_id=org_id, listed=False,
+        )
+        await track_ai_message(
+            org_id, user_id, "editor", ai_model, activity_uuid=activity_uuid,
+        )
 
         # Send done event
         yield f"data: {json.dumps({'type': 'done', 'aichat_uuid': aichat_uuid, 'activity_uuid': activity_uuid})}\n\n"
 
-        # Generate follow-up suggestions
-        follow_ups = await generate_follow_up_suggestions(
-            full_response,
-            ai_friendly_text[:1000],
-            ai_model,
-            user_message
-        )
-
-        if follow_ups:
-            yield f"data: {json.dumps({'type': 'follow_ups', 'follow_up_suggestions': follow_ups})}\n\n"
+        # No follow-up suggestions here: they are learner questions ("what a
+        # student might ask"), the editor never shows them, and the extra model
+        # call was billed to the author. The event was always optional.
+        if meter is not None:
+            credits = await meter.settle(failed=not full_response)
+            yield f"data: {json.dumps({'type': 'credits', 'credits': credits})}\n\n"
 
     except asyncio.CancelledError:
         # Client disconnect / cancellation. Do NOT force a refund here: if the
@@ -413,16 +477,17 @@ async def editor_chat_event_generator(
         # empty), so a disconnect *after* a full response can't be abused to
         # get free AI. Re-raise so Starlette observes the cancel.
         raise
-    except Exception:
+    except Exception as e:
         stream_failed = True
-        logger.exception("Error in editor_chat_event_generator")
-        yield f"data: {json.dumps({'type': 'error', 'message': 'An internal error occurred while processing the AI request.'})}\n\n"
+        log_ai_failure(logger, e, "Error in editor_chat_event_generator")
+        message = ai_error_message(e, "An internal error occurred while processing the AI request.")
+        yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
     finally:
-        if org_id is not None and (stream_failed or not full_response):
+        if meter is not None and not meter.settled:
             try:
-                refund_ai_credit(org_id, 1)
+                await meter.settle(failed=stream_failed or not full_response)
             except Exception:
-                logger.debug("AI credit refund failed", exc_info=True)
+                logger.debug("AI credit settlement failed", exc_info=True)
 
 
 @router.post(
@@ -450,7 +515,7 @@ async def api_editor_ai_start_chat_session_stream(
     This endpoint is aware of the current editor content and can help modify it.
     """
     context = await editor_ai_start_chat_session_stream(
-        chat_session_object, current_user, db_session
+        chat_session_object, current_user, db_session, request
     )
 
     # Create the streaming generator
@@ -462,16 +527,23 @@ async def api_editor_ai_start_chat_session_stream(
         context["ai_model"],
     )
 
+    body = editor_chat_event_generator(
+        stream,
+        context["chat_session"]["aichat_uuid"],
+        context["activity"].activity_uuid,
+        context["user_message"],
+        context["ai_friendly_text"],
+        context["ai_model"],
+        org_id=getattr(context.get("course", None), "org_id", None),
+        user_id=resolve_acting_user_id(current_user),
+        meter=context.get("meter"),
+    )
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        editor_chat_event_generator(
-            stream,
-            context["chat_session"]["aichat_uuid"],
-            context["activity"].activity_uuid,
-            context["user_message"],
-            context["ai_friendly_text"],
-            context["ai_model"],
-            org_id=getattr(context.get("course", None), "org_id", None),
-        ),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -506,7 +578,7 @@ async def api_editor_ai_send_message_stream(
     This endpoint is aware of the current editor content and can help modify it.
     """
     context = await editor_ai_send_message_stream(
-        chat_session_object, current_user, db_session
+        chat_session_object, current_user, db_session, request
     )
 
     # Create the streaming generator
@@ -518,16 +590,23 @@ async def api_editor_ai_send_message_stream(
         context["ai_model"],
     )
 
+    body = editor_chat_event_generator(
+        stream,
+        context["chat_session"]["aichat_uuid"],
+        context["activity"].activity_uuid,
+        context["user_message"],
+        context["ai_friendly_text"],
+        context["ai_model"],
+        org_id=getattr(context.get("course", None), "org_id", None),
+        user_id=resolve_acting_user_id(current_user),
+        meter=context.get("meter"),
+    )
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        editor_chat_event_generator(
-            stream,
-            context["chat_session"]["aichat_uuid"],
-            context["activity"].activity_uuid,
-            context["user_message"],
-            context["ai_friendly_text"],
-            context["ai_model"],
-            org_id=getattr(context.get("course", None), "org_id", None),
-        ),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

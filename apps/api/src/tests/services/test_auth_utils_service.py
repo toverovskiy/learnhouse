@@ -13,6 +13,16 @@ from src.services.auth.utils import get_google_user_info, signWithGoogle
 
 
 class TestAuthUtilsService:
+    @pytest.fixture(autouse=True)
+    def _audience_verified(self):
+        """Audience verification has its own suite; stub it so these tests
+        exercise the userinfo call rather than the (now fail-closed) check."""
+        with patch(
+            "src.services.auth.utils._verify_google_token_audience",
+            new_callable=AsyncMock,
+        ) as verify:
+            yield verify
+
     @pytest.mark.asyncio
     async def test_get_google_user_info_success_and_failure(self):
         response = Mock(status_code=200)
@@ -109,6 +119,7 @@ class TestAuthUtilsService:
             "src.services.auth.utils.random.randint",
             return_value=42,
         ):
+            outcome: dict = {}
             result = await signWithGoogle(
                 request=request,
                 access_token="access-token",
@@ -116,10 +127,14 @@ class TestAuthUtilsService:
                 org_id=10,
                 current_user=current_user,
                 db_session=db_session,
+                outcome=outcome,
             )
 
         assert result is org_result
+        assert outcome == {"joined": True}
         mock_create_with_org.assert_awaited_once()
+        # The caller accepts or closes the address's invitation afterwards.
+        assert mock_create_with_org.call_args.kwargs["keep_invitations"] is True
         created_user = mock_create_with_org.call_args.args[3]
         assert created_user.email == "google@test.com"
         assert created_user.username == "AdaLovelace42"
@@ -177,8 +192,67 @@ class TestAuthUtilsService:
         mock_update_login.assert_called_once_with(user, "10.0.0.7", db_session)
 
     @pytest.mark.asyncio
+    async def test_sign_with_google_existing_user_join_busts_session_cache(self):
+        """/users/session is Redis-cached for 10 minutes and holds the org list, so
+        joining an org without invalidating it leaves the user looking like a
+        non-member of the org they just joined."""
+        request = Mock(spec=Request)
+        request.client = SimpleNamespace(host="10.0.0.7")
+        user = User(
+            id=1,
+            username="existing",
+            first_name="Existing",
+            last_name="User",
+            email="existing@test.com",
+            password="hashed",
+            user_uuid="user_existing",
+            email_verified=True,
+            signup_method="google",
+            creation_date=str(datetime.now(timezone.utc)),
+            update_date=str(datetime.now(timezone.utc)),
+        )
+        db_session = AsyncMock()
+        # First lookup returns the user, the membership lookup returns nothing.
+        user_result = MagicMock()
+        user_result.scalars.return_value.first.return_value = user
+        membership_result = MagicMock()
+        membership_result.scalars.return_value.first.return_value = None
+        db_session.execute.side_effect = [user_result, membership_result]
+
+        with patch(
+            "src.services.auth.utils.get_google_user_info",
+            return_value={"email": "existing@test.com", "email_verified": True},
+        ), patch("src.services.auth.utils.get_client_ip", return_value="10.0.0.7"), patch(
+            "src.services.auth.utils.update_login_info"
+        ), patch(
+            "src.security.features_utils.usage.check_limits_with_usage", AsyncMock()
+        ), patch(
+            "src.security.features_utils.usage.increase_feature_usage", AsyncMock()
+        ), patch(
+            "src.routers.users._invalidate_session_cache"
+        ) as mock_invalidate, patch(
+            "src.services.analytics.analytics.track", new_callable=AsyncMock
+        ) as mock_track:
+            await signWithGoogle(
+                request=request,
+                access_token="access-token",
+                email="existing@test.com",
+                org_id=10,
+                current_user=Mock(),
+                db_session=db_session,
+            )
+
+        mock_invalidate.assert_called_once_with(user.id)
+        mock_track.assert_awaited_once_with(
+            event_name="user_joined_org",
+            org_id=10,
+            user_id=user.id,
+            properties={"join_method": "google"},
+        )
+
+    @pytest.mark.asyncio
     async def test_sign_with_google_username_fallback_to_user(self):
-        """Covers line 76 — username_parts.append('user') when name parts are absent
+        """Covers line 76: username_parts.append('user') when name parts are absent
         and the email has no '@', so the prefix-based branch is also skipped."""
         request = Mock(spec=Request)
         current_user = Mock()
@@ -241,7 +315,7 @@ class TestAuthUtilsService:
                 )
 
         # After the F-03 fix, a missing or unverified Google email is a 401
-        # (authentication failure) rather than a 400 (malformed request) — the
+        # (authentication failure) rather than a 400 (malformed request), so the
         # attacker cannot compensate for it by tweaking their request body.
         assert exc_info.value.status_code == 401
         assert "verified email" in exc_info.value.detail.lower()

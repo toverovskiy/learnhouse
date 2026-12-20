@@ -1,5 +1,5 @@
 import { mergeAttributes, Node } from '@tiptap/core'
-import { ReactNodeViewRenderer } from '@tiptap/react'
+import { lhNodeView } from '@components/Objects/Editor/core/nodeView'
 import dynamic from 'next/dynamic'
 
 const CodePlaygroundComponent = dynamic(() => import('./CodePlaygroundComponent'), {
@@ -27,6 +27,8 @@ export default Node.create({
         default: '# Write your code here\n',
       },
       testCases: {
+        // { id, label, stdin, expectedStdout, hidden? }: hidden tests show
+        // learners a verdict but not their input/output.
         default: [],
       },
       description: {
@@ -68,6 +70,11 @@ export default Node.create({
       additionalFiles: {
         default: [],  // Array of { name: string, content: string }
       },
+      // Stable id for this block's submissions (history). Given on the first
+      // edit in the editor; blocks saved before it existed read as 'unknown'.
+      blockUuid: {
+        default: null,
+      },
     }
   },
 
@@ -84,6 +91,6 @@ export default Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(CodePlaygroundComponent as any)
+    return lhNodeView(CodePlaygroundComponent as any)
   },
 })

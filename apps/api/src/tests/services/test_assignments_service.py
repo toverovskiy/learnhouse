@@ -16,6 +16,7 @@ Session to AsyncSession in this PR:
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -35,6 +36,7 @@ from src.db.courses.assignments import (
     AssignmentTaskSubmissionUpdate,
     AssignmentTaskTypeEnum,
     AssignmentUpdate,
+    AssignmentUserSubmission,
     AssignmentUserSubmissionCreate,
     AssignmentUserSubmissionRead,
     AssignmentUserSubmissionStatus,
@@ -47,6 +49,7 @@ from src.db.trails import Trail
 from src.db.users import APITokenUser
 from src.services.courses.activities.assignments import (
     _block_api_tokens,
+    _check_number_answer,
     _is_assignment_past_due,
     create_assignment,
     create_assignment_submission,
@@ -74,6 +77,7 @@ from src.services.courses.activities.assignments import (
     read_user_assignment_task_submissions,
     read_user_assignment_task_submissions_me,
     read_user_assignment_task_submissions_me_batch,
+    retry_assignment_submission,
     update_assignment,
     update_assignment_submission,
     update_assignment_task,
@@ -217,6 +221,27 @@ class TestCreateAssignment:
         assert isinstance(result, AssignmentRead)
         assert result.title == "New Assignment"
 
+    async def test_creates_assignment_without_a_due_date(
+        self, mock_request, db, org, course, chapter, activity, admin_user
+    ):
+        # Self-paced courses have no deadline that means anything to a learner
+        # who enrolled today, so the date is optional all the way down.
+        obj = AssignmentCreate(
+            title="Self-paced",
+            description="Desc",
+            grading_type=GradingTypeEnum.NUMERIC,
+            org_id=org.id,
+            course_id=course.id,
+            chapter_id=chapter.id,
+            activity_id=activity.id,
+        )
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_LIMITS, new_callable=AsyncMock), \
+             patch(_PATCH_INCREASE, new_callable=AsyncMock):
+            result = await create_assignment(mock_request, obj, admin_user, db)
+        assert result.due_date is None
+        assert _is_assignment_past_due(result) is False
+
     async def test_rejects_activity_from_another_course(
         self, mock_request, db, org, course, chapter, activity, admin_user
     ):
@@ -320,7 +345,9 @@ class TestUpdateAssignment:
     async def test_updates_assignment_title(
         self, mock_request, db, assignment, admin_user
     ):
-        with patch(_PATCH_RBAC, new_callable=AsyncMock):
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments.notify_ee_course_content_changed"
+        ) as notify:
             result = await update_assignment(
                 mock_request,
                 assignment.assignment_uuid,
@@ -329,6 +356,39 @@ class TestUpdateAssignment:
                 db,
             )
         assert result.title == "Updated Title"
+        # Title and due date follow to LMS gradebook columns (LTI).
+        notify.assert_called_once_with(assignment.course_id)
+
+    async def test_explicit_null_due_date_removes_the_deadline(
+        self, mock_request, db, assignment, admin_user
+    ):
+        # A teacher moving an assignment into a self-paced course has to be
+        # able to take the deadline off, not only push it further out.
+        with patch(_PATCH_RBAC, new_callable=AsyncMock):
+            result = await update_assignment(
+                mock_request,
+                assignment.assignment_uuid,
+                AssignmentUpdate(due_date=None),
+                admin_user,
+                db,
+            )
+        assert result.due_date is None
+
+    async def test_omitting_due_date_leaves_the_deadline_alone(
+        self, mock_request, db, assignment, admin_user
+    ):
+        # Every field on AssignmentUpdate defaults to None, so "not sent" and
+        # "sent as null" have to stay distinguishable.
+        original = assignment.due_date
+        with patch(_PATCH_RBAC, new_callable=AsyncMock):
+            result = await update_assignment(
+                mock_request,
+                assignment.assignment_uuid,
+                AssignmentUpdate(title="Still Due"),
+                admin_user,
+                db,
+            )
+        assert result.due_date == original
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +481,20 @@ class TestCreateAssignmentTask:
             with pytest.raises(HTTPException) as exc:
                 await create_assignment_task(mock_request, "nonexistent", obj, admin_user, db)
         assert exc.value.status_code == 404
+
+    def test_negative_max_grade_value_is_rejected(self):
+        # A negative max would subtract from the assignment total and could hand
+        # out a certificate on a vacuous pass; the request models must reject it.
+        from pydantic import ValidationError
+        from src.db.courses.assignments import AssignmentTaskUpdate
+        with pytest.raises(ValidationError):
+            AssignmentTaskCreate(
+                title="T", description="D", hint="",
+                assignment_type=AssignmentTaskTypeEnum.SHORT_ANSWER,
+                contents={}, max_grade_value=-5,
+            )
+        with pytest.raises(ValidationError):
+            AssignmentTaskUpdate(max_grade_value=-1)
 
     async def test_creates_task_successfully(
         self, mock_request, db, assignment, admin_user
@@ -597,11 +671,39 @@ class TestHandleAssignmentTaskSubmission:
             )
         assert isinstance(result, AssignmentTaskSubmissionRead)
 
+    async def test_learner_cannot_hand_in_a_file_someone_else_uploaded(
+        self, mock_request, db, assignment_task, regular_user
+    ):
+        obj = AssignmentTaskSubmissionUpdate(
+            task_submission={"fileUUID": f"x_submission_u{regular_user.id + 1}.pdf"},
+        )
+        # is_instructor → False, enrollment → True
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, side_effect=[False, True]):
+            with pytest.raises(HTTPException) as exc:
+                await handle_assignment_task_submission(
+                    mock_request, assignment_task.assignment_task_uuid, obj, regular_user, db
+                )
+        assert exc.value.status_code == 403
+
+    async def test_learner_can_hand_in_their_own_file(
+        self, mock_request, db, assignment_task, regular_user
+    ):
+        obj = AssignmentTaskSubmissionUpdate(
+            task_submission={"fileUUID": f"x_submission_u{regular_user.id}.pdf"},
+        )
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, side_effect=[False, True]):
+            result = await handle_assignment_task_submission(
+                mock_request, assignment_task.assignment_task_uuid, obj, regular_user, db
+            )
+        assert result.task_submission["fileUUID"].endswith(f"_u{regular_user.id}.pdf")
+
     async def test_regular_user_cannot_self_assign_grade(
         self, mock_request, db, assignment_task, regular_user
     ):
         # SECURITY: a non-instructor submitting with a non-zero grade is
-        # rejected — students cannot grade their own work.
+        # rejected; students cannot grade their own work.
         obj = AssignmentTaskSubmissionUpdate(
             task_submission={"answer": "x"},
             grade=50,
@@ -615,6 +717,44 @@ class TestHandleAssignmentTaskSubmission:
                 )
         assert exc.value.status_code == 403
         assert "grade" in exc.value.detail.lower()
+
+    async def test_instructor_autosave_with_zero_grade_saves_progress(
+        self, mock_request, db, assignment_task, regular_user
+    ):
+        # An instructor taking their own course autosaves quiz answers through
+        # this path with no target uuid. The quiz autosave sends grade=0 and
+        # feedback="" (a placeholder, not a grade) and it must save, not raise
+        # "the learner has no submission for it".
+        obj = AssignmentTaskSubmissionUpdate(
+            task_submission={"answer": "hello"},
+            grade=0,
+            task_submission_grade_feedback="",
+        )
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True):
+            result = await handle_assignment_task_submission(
+                mock_request, assignment_task.assignment_task_uuid, obj, regular_user, db
+            )
+        assert isinstance(result, AssignmentTaskSubmissionRead)
+
+    async def test_instructor_real_grade_without_target_still_rejected(
+        self, mock_request, db, assignment_task, regular_user
+    ):
+        # The integrity guard stays: a real grade with no target submission uuid
+        # would otherwise write a phantom instructor-owned row while the learner's
+        # grade never moves, so it must fail loudly.
+        obj = AssignmentTaskSubmissionUpdate(
+            task_submission={"answer": "x"},
+            grade=80,
+        )
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True):
+            with pytest.raises(HTTPException) as exc:
+                await handle_assignment_task_submission(
+                    mock_request, assignment_task.assignment_task_uuid, obj, regular_user, db
+                )
+        assert exc.value.status_code == 400
+        assert "no submission" in exc.value.detail.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -748,7 +888,8 @@ class TestUpdateAssignmentSubmission:
             attempt_number=1,
         )
         with patch(_PATCH_RBAC, new_callable=AsyncMock), \
-             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True):
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True), \
+             patch("src.services.courses.activities.assignments.notify_ee_learner_progress") as notify:
             result = await update_assignment_submission(
                 mock_request,
                 regular_user.id,
@@ -758,6 +899,8 @@ class TestUpdateAssignmentSubmission:
                 db,
             )
         assert isinstance(result, AssignmentUserSubmissionRead)
+        # An instructor-set grade/status must reach external gradebooks (LTI).
+        notify.assert_called_once_with(regular_user.id, assignment.course_id)
 
 
 # ---------------------------------------------------------------------------
@@ -794,7 +937,8 @@ class TestDeleteAssignmentSubmission:
         self, mock_request, db, assignment, user_submission, admin_user, regular_user
     ):
         with patch(_PATCH_RBAC, new_callable=AsyncMock), \
-             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True):
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True), \
+             patch("src.services.courses.activities.assignments.notify_ee_learner_progress") as notify:
             result = await delete_assignment_submission(
                 mock_request,
                 regular_user.id,
@@ -803,6 +947,7 @@ class TestDeleteAssignmentSubmission:
                 db,
             )
         assert result["message"] == "Assignment User Submission deleted"
+        notify.assert_called_once_with(regular_user.id, assignment.course_id)
 
 
 # ---------------------------------------------------------------------------
@@ -912,7 +1057,7 @@ class TestManuallyGradedSkipsVerification:
     ):
         # SHORT_ANSWER task expects "4"; student submitted "5" (wrong). The
         # auto-verifier would compute 0, but the teacher set grade=100 with
-        # manually_graded=True — the override must hold.
+        # manually_graded=True; the override must hold.
         ts = await self._make_task_submission(
             db, assignment_task, regular_user,
             ts_id=41, uuid_suffix="manual",
@@ -1113,7 +1258,8 @@ class TestMarkActivityAsDoneForUser:
             db, org.id, course.id, activity.id, regular_user.id
         )
         with patch(_PATCH_RBAC, new_callable=AsyncMock), \
-             patch(_PATCH_CERT, new_callable=AsyncMock):
+             patch(_PATCH_CERT, new_callable=AsyncMock), \
+             patch("src.services.courses.activities.assignments.notify_ee_learner_progress") as notify:
             result = await mark_activity_as_done_for_user(
                 mock_request,
                 regular_user.id,
@@ -1124,6 +1270,7 @@ class TestMarkActivityAsDoneForUser:
         assert result["message"] == "Activity marked as done for user"
         await db.refresh(step)
         assert step.complete is True
+        notify.assert_called_once_with(regular_user.id, course.id)
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1297,74 @@ class TestGetAssignmentsFromCourse:
         assert isinstance(result, list)
         assert len(result) == 1
         assert result[0].assignment_uuid == assignment.assignment_uuid
+
+    async def _add_submission(self, db, assignment, user_id, status):
+        db.add(AssignmentUserSubmission(
+            assignment_id=assignment.id,
+            user_id=user_id,
+            assignmentusersubmission_uuid=f"assignmentusersubmission_{uuid4()}",
+            submission_status=status,
+            grade=0,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        ))
+        await db.commit()
+
+    async def test_instructor_gets_submission_counts(
+        self, mock_request, db, course, assignment, admin_user, regular_user
+    ):
+        await self._add_submission(db, assignment, admin_user.id, AssignmentUserSubmissionStatus.LATE)
+        await self._add_submission(db, assignment, regular_user.id, AssignmentUserSubmissionStatus.GRADED)
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments._is_assignment_instructor",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            result = await get_assignments_from_course(
+                mock_request, course.course_uuid, admin_user, db
+            )
+        assert result[0].course_uuid == course.course_uuid
+        assert result[0].activity_uuid is not None
+        assert result[0].submission_counts == {
+            "total": 2,
+            "to_grade": 1,
+            "graded": 1,
+            "late": 1,
+            "pending": 0,
+            "not_submitted": 0,
+        }
+
+    async def test_instructor_counts_are_zero_without_submissions(
+        self, mock_request, db, course, assignment, admin_user
+    ):
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments._is_assignment_instructor",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            result = await get_assignments_from_course(
+                mock_request, course.course_uuid, admin_user, db
+            )
+        assert result[0].submission_counts["total"] == 0
+        assert result[0].submission_counts["to_grade"] == 0
+
+    async def test_learner_gets_no_submission_counts(
+        self, mock_request, db, course, assignment, regular_user
+    ):
+        await self._add_submission(db, assignment, regular_user.id, AssignmentUserSubmissionStatus.SUBMITTED)
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments._is_assignment_instructor",
+            new_callable=AsyncMock,
+            return_value=False,
+        ), patch(
+            "src.services.courses.activities.assignments.verify_activity_reader_access",
+            new_callable=AsyncMock,
+        ):
+            result = await get_assignments_from_course(
+                mock_request, course.course_uuid, regular_user, db
+            )
+        assert len(result) == 1
+        assert result[0].submission_counts is None
 
 
 # ---------------------------------------------------------------------------
@@ -1209,9 +1424,29 @@ class TestPutAssignmentTaskSubmissionFile:
             )
         assert result is None
 
+    async def test_upload_is_tagged_with_the_uploader(
+        self, mock_request, db, regular_user, assignment_task
+    ):
+        upload = AsyncMock(return_value=f"x_submission_u{regular_user.id}.pdf")
+        with patch(
+            "src.services.courses.activities.assignments.verify_activity_reader_access",
+            new_callable=AsyncMock,
+        ), patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, side_effect=[True, False]), patch(
+            "src.services.courses.activities.assignments.upload_submission_file", upload
+        ):
+            result = await put_assignment_task_submission_file(
+                mock_request,
+                db,
+                assignment_task.assignment_task_uuid,
+                regular_user,
+                SimpleNamespace(filename="essay.pdf"),
+            )
+        assert result == {"file_uuid": f"x_submission_u{regular_user.id}.pdf"}
+        assert upload.await_args.args[-1] == regular_user.id
+
 
 # ---------------------------------------------------------------------------
-# handle_assignment_task_submission — UUID fallback branch (line 1342)
+# handle_assignment_task_submission: UUID fallback branch (line 1342)
 # ---------------------------------------------------------------------------
 
 
@@ -1586,7 +1821,7 @@ class TestDeleteAssignmentTaskSubmission:
 
 
 # ---------------------------------------------------------------------------
-# create_assignment_submission — new TrailRun / TrailStep branches + auto_grading
+# create_assignment_submission: new TrailRun / TrailStep branches + auto_grading
 # ---------------------------------------------------------------------------
 
 _PATCH_TRAIL_PRESENCE = "src.services.courses.activities.assignments.check_trail_presence"
@@ -1665,7 +1900,7 @@ class TestCreateAssignmentSubmission:
 
 
 # ---------------------------------------------------------------------------
-# delete_assignment_submission — certification revocation branch (lines 2292-2297)
+# delete_assignment_submission: certification revocation branch (lines 2292-2297)
 # ---------------------------------------------------------------------------
 
 
@@ -1874,7 +2109,7 @@ class TestDueDateEnforcement:
 
 
 # ---------------------------------------------------------------------------
-# update_assignment_submission — protected-field stripping (lines 2252-2254)
+# update_assignment_submission: protected-field stripping (lines 2252-2254)
 # ---------------------------------------------------------------------------
 
 
@@ -1938,7 +2173,7 @@ class TestUpdateAssignmentSubmissionProtectedFields:
         # SECURITY: the row's assignment_id is fixed by the URL/lookup keys.
         # Even an instructor must NOT be able to reparent a submission onto a
         # different assignment via the request body (assignment ids are global
-        # integers — this would be a cross-tenant write).
+        # integers, so this would be a cross-tenant write).
         other = Assignment(
             id=12,
             title="Other Assignment 2",
@@ -1972,3 +2207,153 @@ class TestUpdateAssignmentSubmissionProtectedFields:
             )
         # Unchanged: the submission still belongs to the original assignment.
         assert result.assignment_id == assignment.id
+
+
+class TestAssignmentIntegrityGuards:
+    """Guards added after an audit found several ways to corrupt graded work."""
+
+    async def _set_due(self, db, assignment, due_date):
+        assignment.due_date = due_date
+        db.add(assignment)
+        await db.commit()
+        await db.refresh(assignment)
+
+    async def _user_submission(self, db, assignment, user, status):
+        sub = AssignmentUserSubmission(
+            assignment_id=assignment.id,
+            user_id=user.id,
+            assignmentusersubmission_uuid=f"assignmentusersubmission_{uuid4()}",
+            submission_status=status,
+            grade=0,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+        db.add(sub)
+        await db.commit()
+        await db.refresh(sub)
+        return sub
+
+    async def test_learner_cannot_edit_answers_after_submitting(
+        self, mock_request, db, assignment, assignment_task, regular_user
+    ):
+        """Answers freeze at hand-in.
+
+        Otherwise a learner who has been shown the answer key (show_correct_answers
+        reveals it post-grade) could replay the correct answers, and the next
+        re-grade (which re-derives from the CURRENT stored answers) would score
+        the tampered version.
+        """
+        await self._user_submission(
+            db, assignment, regular_user, AssignmentUserSubmissionStatus.GRADED
+        )
+        obj = AssignmentTaskSubmissionUpdate(task_submission={"answer": "tampered"})
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, side_effect=[False, True]):
+            with pytest.raises(HTTPException) as exc:
+                await handle_assignment_task_submission(
+                    mock_request, assignment_task.assignment_task_uuid, obj, regular_user, db
+                )
+        assert exc.value.status_code == 403
+        assert "already been handed in" in exc.value.detail
+
+    async def test_learner_can_still_edit_answers_while_pending(
+        self, mock_request, db, assignment, assignment_task, regular_user
+    ):
+        """A PENDING row is an attempt in progress, so saving must keep working."""
+        await self._user_submission(
+            db, assignment, regular_user, AssignmentUserSubmissionStatus.PENDING
+        )
+        obj = AssignmentTaskSubmissionUpdate(task_submission={"answer": "draft"})
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, side_effect=[False, True]):
+            result = await handle_assignment_task_submission(
+                mock_request, assignment_task.assignment_task_uuid, obj, regular_user, db
+            )
+        assert isinstance(result, AssignmentTaskSubmissionRead)
+
+    async def test_instructor_grade_without_target_submission_is_rejected(
+        self, mock_request, db, assignment_task, admin_user
+    ):
+        """Grading a task the learner never submitted used to write the grade to
+        the INSTRUCTOR's own row, force it to 0, and report success."""
+        obj = AssignmentTaskSubmissionUpdate(grade=8)
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True):
+            with pytest.raises(HTTPException) as exc:
+                await handle_assignment_task_submission(
+                    mock_request, assignment_task.assignment_task_uuid, obj, admin_user, db
+                )
+        assert exc.value.status_code == 400
+        assert "no submission" in exc.value.detail
+
+    async def test_instructor_answer_without_target_submission_still_allowed(
+        self, mock_request, db, assignment_task, admin_user
+    ):
+        """An instructor taking their own course saves ANSWERS through the same
+        path with no target uuid; the grade guard must not catch that."""
+        obj = AssignmentTaskSubmissionUpdate(task_submission={"answer": "x"})
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True):
+            result = await handle_assignment_task_submission(
+                mock_request, assignment_task.assignment_task_uuid, obj, admin_user, db
+            )
+        assert isinstance(result, AssignmentTaskSubmissionRead)
+
+    async def test_retry_past_due_is_rejected(
+        self, mock_request, db, assignment, course, regular_user
+    ):
+        """Retry wipes answers, grade, trail step and certificate. Past the
+        deadline the learner can never resubmit, so this destroyed graded work."""
+        assignment.allow_retries = True
+        await self._set_due(db, assignment, "2000-01-01")
+        await self._user_submission(
+            db, assignment, regular_user, AssignmentUserSubmissionStatus.GRADED
+        )
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=False):
+            with pytest.raises(HTTPException) as exc:
+                await retry_assignment_submission(
+                    mock_request, assignment.assignment_uuid, regular_user, db
+                )
+        assert exc.value.status_code == 403
+        assert "deadline has passed" in exc.value.detail
+
+    async def test_grading_a_pending_submission_is_rejected(
+        self, mock_request, db, assignment, course, regular_user, admin_user
+    ):
+        """A PENDING row is a retry in flight with its task rows deleted.
+        Grading it summed an empty set, wrote 0, and locked the learner out."""
+        await self._user_submission(
+            db, assignment, regular_user, AssignmentUserSubmissionStatus.PENDING
+        )
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_AUTH_ROLES, new_callable=AsyncMock, return_value=True), \
+             patch(_PATCH_DISPATCH, new_callable=AsyncMock), \
+             patch(_PATCH_TRACK, new_callable=AsyncMock):
+            with pytest.raises(HTTPException) as exc:
+                await grade_assignment_submission(
+                    mock_request, regular_user.id, assignment.assignment_uuid, admin_user, db
+                )
+        assert exc.value.status_code == 400
+        assert "not handed in" in exc.value.detail
+
+
+class TestNumberAnswerSignedThousands:
+    """Signed thousands-grouped numbers were parsed as decimals."""
+
+    def test_negative_grouped_integer_matches(self):
+        assert _check_number_answer("-1,000", -1000, 0) is True
+
+    def test_plus_signed_grouped_integer_matches(self):
+        assert _check_number_answer("+1,000", 1000, 0) is True
+
+    def test_negative_multi_group_matches(self):
+        assert _check_number_answer("-1,234,567", -1234567, 0) is True
+
+    def test_negative_grouped_decimal_matches(self):
+        assert _check_number_answer("-1,000.50", -1000.5, 0) is True
+
+    def test_european_decimal_still_parsed_as_decimal(self):
+        """The disambiguation this regex feeds must not regress: a bare
+        "3,14" is still a European decimal, not three-thousand-fourteen."""
+        assert _check_number_answer("3,14", 3.14, 0) is True

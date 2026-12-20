@@ -4,6 +4,29 @@ from typing import Literal, Optional
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
+# One-shot guard for the missing-credential report below: config is loaded on
+# every request, and repeating the report drowns out every other startup log.
+_LOGGED_MISSING_INTERNAL_KEYS = False
+# Same, for the example-JWT-secret warning.
+_LOGGED_PLACEHOLDER_JWT_SECRET = False
+
+# Example values from .env.example files and the docs. A deployment that kept
+# one has a secret anyone can read. Keep in sync with apps/collab/src/index.ts.
+PLACEHOLDER_SECRETS = frozenset({
+    "your-jwt-secret-key",
+    "your-internal-key",
+    "CHANGE_ME_generate_with_openssl_rand_hex_32",
+    "replace-with-at-least-32-random-characters",
+    "replace-with-random-shared-secret",
+})
+
+
+def shared_secret_from_env(name: str) -> str:
+    """A service-to-service key from the environment, or "" when it is unset or
+    still an example value (which anyone can read, so it must open nothing)."""
+    value = os.getenv(name, "")
+    return "" if value in PLACEHOLDER_SECRETS else value
+
 
 class CookieConfig(BaseModel):
     domain: str
@@ -47,7 +70,7 @@ class AIConfig(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
     # Three model tiers (provider-specific strings). Defaults to the Gemini 3 family when
-    # unset — see src/services/ai/llm/tiers.py.
+    # unset; see src/services/ai/llm/tiers.py.
     model_fast: str | None = None
     model_standard: str | None = None
     model_pro: str | None = None
@@ -61,7 +84,7 @@ class AIConfig(BaseModel):
     # Moonshot, Mistral, OpenRouter, Bedrock) that have no embeddings API of their own.
     gemini_api_key: str | None = None
     # Image generation model (Google "nano banana" family). Image generation is a
-    # Google-only path — it always uses the Google GenAI SDK regardless of the
+    # Google-only path: it always uses the Google GenAI SDK regardless of the
     # configured text `provider`, resolving its key from `api_key` (when provider
     # is Google) or `gemini_api_key`. Override the exact model id with
     # LEARNHOUSE_AI_IMAGE_MODEL; defaults to the GA `gemini-2.5-flash-image`
@@ -70,9 +93,30 @@ class AIConfig(BaseModel):
     # Text-to-speech / podcast model (Google Gemini TTS). Like image generation
     # this is a Google-only path resolving its key from `api_key` (when provider
     # is Google) or `gemini_api_key`. Override the exact model id with
-    # LEARNHOUSE_AI_TTS_MODEL; defaults to `gemini-2.5-flash-preview-tts`. All
-    # Gemini TTS models are currently preview, so keep this configurable.
+    # LEARNHOUSE_AI_TTS_MODEL; defaults to the GA `gemini-3.8-flash-tts`.
     tts_model: str | None = None
+    # Model used by the Atlas dashboard agent (resolved by the provider-agnostic
+    # LLM layer). Defaults to a fast tier because tool-use latency adds up fast;
+    # override via LEARNHOUSE_ATLAS_MODEL for harder reasoning tasks.
+    atlas_model: str | None = None
+    # Atlas thinking effort (minimal, low, medium, high; unset = the
+    # provider's default). Lower effort answers sooner; see LEARNHOUSE_ATLAS_THINKING.
+    atlas_thinking: str | None = None
+
+
+class MCPConfig(BaseModel):
+    # The MCP server mounted at /mcp on the API, for external agents (Claude,
+    # ChatGPT, Cursor, ...). On by default: every call acts as a signed-in
+    # member (OAuth) or an API token, so it can do no more than that member or
+    # token already can. LEARNHOUSE_MCP_ENABLED=false turns the endpoint off.
+    enabled: bool = True
+    # Public URL of the endpoint, e.g. https://api.example.com/mcp. OAuth
+    # tokens are bound to it, so set it whenever a proxy rewrites the host or
+    # scheme. Derived from each request when unset.
+    public_url: str | None = None
+    # Domain-verification token the ChatGPT app directory asks for, served as
+    # plain text at /.well-known/openai-apps-challenge. Unset means 404.
+    openai_apps_challenge: str | None = None
 
 
 class S3ApiConfig(BaseModel):
@@ -97,11 +141,20 @@ class HostingConfig(BaseModel):
     self_hosted: bool
     cookie_config: CookieConfig
     content_delivery: ContentDeliveryConfig
+    # Cap for non-multipart request bodies (JSON, form-urlencoded, raw);
+    # 0 disables it. Multipart uploads keep their per-route limits.
+    max_request_body_mb: int = 25
 
 
 class MailingConfig(BaseModel):
     email_provider: Literal["resend", "smtp"]
     system_email_address: str
+    # Display name only. The From ADDRESS is always ``system_email_address``:
+    # it is the domain carrying the verified SPF/DKIM records, so making it
+    # configurable would break DKIM alignment and burn a shared sending
+    # reputation. Organizations may override this name per-org; see
+    # ``src/services/email/sender.py``.
+    system_email_sender_name: Optional[str] = "LearnHouse"
     resend_api_key: Optional[str] = None
     smtp_host: Optional[str] = None
     smtp_port: Optional[int] = 587
@@ -140,27 +193,124 @@ class LearnHouseConfig(BaseModel):
     redis_config: RedisConfig
     security_config: SecurityConfig
     ai_config: AIConfig
+    mcp_config: MCPConfig = MCPConfig()
     mailing_config: MailingConfig
     payments_config: InternalPaymentsConfig
     tinybird_config: TinybirdConfig | None
     judge0_config: Judge0Config | None
 
 
-def get_learnhouse_config() -> LearnHouseConfig:
+def _env_bool(env_value, yaml_value):
+    """Resolve a boolean setting from an env string, falling back to YAML.
 
-    load_dotenv()
+    Env vars arrive as strings, and `"false" or yaml_value` evaluates to the
+    string "false", which is truthy. So `LEARNHOUSE_SELF_HOSTED=false` used to
+    read as True and pin tenancy to "single", collapsing the CORS regex and
+    making the session cookie host-only; `LEARNHOUSE_SSL=false` produced https
+    magic links on a plain-HTTP install. Both failed with no error, and
+    explicitly disabling a flag is the natural way to write it.
 
-    # Get the YAML file
-    yaml_path = os.path.join(os.path.dirname(__file__), "config.yaml")
+    `development_mode` and `saas_mode` already parse correctly above; this is
+    the same logic for the settings that were still using bare `or`.
+    """
+    value = yaml_value if env_value is None or env_value == "" else env_value
+    if value is None or isinstance(value, bool):
+        return value
+    # YAML gives a real bool for `ssl: false` but a string for `ssl: "false"`,
+    # and the quoted form is easy to write by accident. Parse both sides the
+    # same way rather than only fixing the env side.
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
 
-    # Load the YAML file
+
+_yaml_cache: dict = {}
+
+
+def _load_yaml_config(yaml_path: str) -> dict:
+    """Parse config.yaml, memoised on (path, mtime, size).
+
+    Parsing dominates the cost of building the config, roughly 9ms of a 10ms
+    call, since this function is not otherwise cached and every caller re-reads
+    the file. That was tolerable while config was read at startup, and stopped
+    being tolerable once /instance/info began resolving deployment mode per
+    request.
+
+    Only the file parse is cached. Every environment variable is still read
+    live on each call, so nothing that reads env changes behaviour, and tests
+    that mutate the environment between calls keep working. Editing the file
+    invalidates on mtime/size, which keeps local edit-reload behaviour intact.
+    """
+    try:
+        st = os.stat(yaml_path)
+        key = (yaml_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+
+    if key is not None and key in _yaml_cache:
+        return _yaml_cache[key]
+
     with open(yaml_path, "r", encoding="utf-8") as f:
-        yaml_config = yaml.safe_load(f)
-    
-    # Ensure yaml_config is not None (defensive programming)
-    if yaml_config is None:
-        yaml_config = {}
+        parsed = yaml.safe_load(f)
 
+    # Defensive: an empty file parses to None.
+    parsed = parsed if parsed is not None else {}
+
+    if key is not None:
+        _yaml_cache.clear()  # only ever one live config file
+        _yaml_cache[key] = parsed
+    return parsed
+
+
+# The last config built, with the inputs it was built from: (yaml dict, env).
+_config_cache: Optional[tuple] = None
+_dotenv_loaded = False
+
+
+def get_learnhouse_config() -> LearnHouseConfig:
+    """The LearnHouse config, rebuilt only when its inputs change.
+
+    It is read several times per request (auth, CSRF, plan checks, Redis), and
+    building it reads ~100 environment variables and constructs a dozen
+    models, ~0.4 ms each time. Its only inputs are config.yaml (already
+    memoised on mtime by ``_load_yaml_config``) and the environment, so the
+    built object is reused for as long as both are unchanged: a changed
+    variable (a deploy, or a test's ``monkeypatch.setenv``) builds a fresh one
+    on the next call, exactly as before. Callers treat it as read-only.
+
+    ``.env`` is loaded on the first call. ``load_dotenv`` never overrides a
+    variable that is already set, so loading it again on every call only
+    repeated the file search (a directory walk and a read each time).
+    """
+    global _config_cache, _dotenv_loaded
+    if not _dotenv_loaded:
+        load_dotenv()
+        _dotenv_loaded = True
+
+    yaml_path = os.path.join(os.path.dirname(__file__), "config.yaml")
+    yaml_config = _load_yaml_config(yaml_path)
+    env = _environ_snapshot()
+    cached = _config_cache
+    # Identity on the yaml dict: _load_yaml_config returns the same object
+    # until the file changes (the cache entry holds it, so its id can't be
+    # reused by a newer parse).
+    if cached is not None and cached[0] is yaml_config and cached[1] == env:
+        return cached[2]
+    config = _build_learnhouse_config(yaml_config)
+    _config_cache = (yaml_config, env, config)
+    return config
+
+
+def _environ_snapshot() -> dict:
+    """A cheap, comparable copy of the environment.
+
+    CPython keeps the raw (bytes) mapping behind os.environ; copying and
+    comparing it costs well under a microsecond, against ~30 µs for decoding
+    every item through the public mapping.
+    """
+    raw = getattr(os.environ, "_data", None)
+    return dict(raw) if isinstance(raw, dict) else dict(os.environ)
+
+
+def _build_learnhouse_config(yaml_config: dict) -> LearnHouseConfig:
     # General Config
 
     # Development Mode
@@ -201,6 +351,21 @@ def get_learnhouse_config() -> LearnHouseConfig:
             "SECURITY ERROR: LEARNHOUSE_AUTH_JWT_SECRET_KEY must be set. "
             "Generate a secure key with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
+    global _LOGGED_PLACEHOLDER_JWT_SECRET
+    if auth_jwt_secret_key in PLACEHOLDER_SECRETS and not _LOGGED_PLACEHOLDER_JWT_SECRET:
+        # Warn rather than refuse: the key also derives the encryption for
+        # stored webhook and MFA secrets and peppers API tokens, so rotating it
+        # is a planned migration, not something to force on an upgrade. Once
+        # per process: config is loaded on every request.
+        _LOGGED_PLACEHOLDER_JWT_SECRET = True
+        import logging as _cfg_log
+        _cfg_log.getLogger(__name__).critical(
+            "SECURITY: LEARNHOUSE_AUTH_JWT_SECRET_KEY is the example value from the docs, "
+            "so anyone can sign valid sessions for this instance. Rotate it to a random value "
+            "(python -c \"import secrets; print(secrets.token_urlsafe(32))\"). Rotating signs "
+            "everyone out and invalidates stored webhook secrets, API tokens and MFA enrolments "
+            "unless LEARNHOUSE_MFA_ENCRYPTION_KEY is set."
+        )
     if len(auth_jwt_secret_key) < 32:
         raise ValueError(
             "SECURITY ERROR: LEARNHOUSE_AUTH_JWT_SECRET_KEY must be at least 32 characters. "
@@ -238,10 +403,10 @@ def get_learnhouse_config() -> LearnHouseConfig:
     contact_email = env_contact_email or yaml_config.get("contact_email")
 
     domain = env_domain or yaml_config.get("hosting_config", {}).get("domain")
-    ssl = env_ssl or yaml_config.get("hosting_config", {}).get("ssl")
+    ssl = _env_bool(env_ssl, yaml_config.get("hosting_config", {}).get("ssl"))
     port = env_port or yaml_config.get("hosting_config", {}).get("port")
-    use_default_org = env_use_default_org or yaml_config.get("hosting_config", {}).get(
-        "use_default_org"
+    use_default_org = _env_bool(
+        env_use_default_org, yaml_config.get("hosting_config", {}).get("use_default_org")
     )
     allowed_origins = env_allowed_origins or yaml_config.get("hosting_config", {}).get(
         "allowed_origins"
@@ -249,11 +414,14 @@ def get_learnhouse_config() -> LearnHouseConfig:
     allowed_regexp = env_allowed_regexp or yaml_config.get("hosting_config", {}).get(
         "allowed_regexp"
     )
-    self_hosted = env_self_hosted or yaml_config.get("hosting_config", {}).get(
-        "self_hosted"
+    self_hosted = _env_bool(
+        env_self_hosted, yaml_config.get("hosting_config", {}).get("self_hosted")
     )
+    max_request_body_mb = os.environ.get("LEARNHOUSE_MAX_REQUEST_BODY_MB") or yaml_config.get(
+        "hosting_config", {}
+    ).get("max_request_body_mb", 25)
 
-    # Tenancy mode — single explicit knob that supersedes the older overlapping
+    # Tenancy mode: a single explicit knob that supersedes the older overlapping
     # flags (`self_hosted`, `use_default_org`). Two values:
     #   - "multi":  slug.{LEARNHOUSE_DOMAIN} subdomain detection. Requires EE
     #               and a configured domain.
@@ -275,14 +443,14 @@ def get_learnhouse_config() -> LearnHouseConfig:
     else:
         # Inference picks "multi" only when there's a clear signal the
         # operator intends subdomain-based tenancy. Two signals qualify:
-        #   1. SaaS mode is on (LEARNHOUSE_SAAS=true) — SaaS deployments are
+        #   1. SaaS mode is on (LEARNHOUSE_SAAS=true). SaaS deployments are
         #      always multi-tenant by definition.
         #   2. EE is available AND a shared-subdomain cookie was configured
         #      (LEARNHOUSE_COOKIE_DOMAIN starts with "."). The dotted cookie
-        #      domain is the strong signal — operators only set it when they
+        #      domain is the strong signal; operators only set it when they
         #      want subdomains to share auth.
         # Plain EE on a VPS without a dotted cookie domain falls through to
-        # "single" — which is the right default for the EE-self-host case
+        # "single", which is the right default for the EE-self-host case
         # (one org on a custom domain, EE features available locally).
         try:
             from src.core.ee_hooks import is_ee_available as _is_ee_available
@@ -318,7 +486,7 @@ def get_learnhouse_config() -> LearnHouseConfig:
     # subdomain can read the session cookie. Refuse single-label public
     # parents outright (e.g. ".com"); warn on any other broad parent unless
     # the operator opts in with LEARNHOUSE_COOKIE_DOMAIN_ALLOW_BROAD=true.
-    # ".localhost" is exempt — it's an RFC 6761 reserved TLD, not routable.
+    # ".localhost" is exempt; it's an RFC 6761 reserved TLD, not routable.
     _eff_dev_mode = (
         env_development_mode
         if env_development_mode is not None
@@ -426,6 +594,7 @@ def get_learnhouse_config() -> LearnHouseConfig:
     env_email_provider = os.environ.get("LEARNHOUSE_EMAIL_PROVIDER")
     env_resend_api_key = os.environ.get("LEARNHOUSE_RESEND_API_KEY")
     env_system_email_address = os.environ.get("LEARNHOUSE_SYSTEM_EMAIL_ADDRESS")
+    env_system_email_sender_name = os.environ.get("LEARNHOUSE_SYSTEM_EMAIL_SENDER_NAME")
     env_smtp_host = os.environ.get("LEARNHOUSE_SMTP_HOST")
     env_smtp_port = os.environ.get("LEARNHOUSE_SMTP_PORT")
     env_smtp_username = os.environ.get("LEARNHOUSE_SMTP_USERNAME")
@@ -441,6 +610,11 @@ def get_learnhouse_config() -> LearnHouseConfig:
     system_email_address = env_system_email_address or yaml_config.get(
         "mailing_config", {}
     ).get("system_email_address")
+    # Defaults to "LearnHouse" so an unset deployment keeps the historical
+    # From name exactly as it was.
+    system_email_sender_name = env_system_email_sender_name or yaml_config.get(
+        "mailing_config", {}
+    ).get("system_email_sender_name", "LearnHouse")
     smtp_host = env_smtp_host or yaml_config.get("mailing_config", {}).get("smtp_host")
     smtp_port = int(env_smtp_port) if env_smtp_port else yaml_config.get("mailing_config", {}).get("smtp_port", 587)
     smtp_username = env_smtp_username or yaml_config.get("mailing_config", {}).get("smtp_username")
@@ -450,7 +624,8 @@ def get_learnhouse_config() -> LearnHouseConfig:
         else yaml_config.get("mailing_config", {}).get("smtp_use_tls", True)
     )
 
-    # Tinybird config — auto-enabled when API URL is set
+    # Legacy Tinybird credentials: only read by the Enterprise one-time import of old
+    # analytics data. Analytics itself no longer uses Tinybird.
     env_tinybird_api_url = os.environ.get("LEARNHOUSE_TINYBIRD_API_URL")
     env_tinybird_ingest_token = os.environ.get("LEARNHOUSE_TINYBIRD_INGEST_TOKEN")
     env_tinybird_read_token = os.environ.get("LEARNHOUSE_TINYBIRD_READ_TOKEN")
@@ -467,7 +642,7 @@ def get_learnhouse_config() -> LearnHouseConfig:
             read_token=tinybird_read_token,
         )
 
-    # Judge0 config — auto-enabled when API URL is set
+    # Judge0 config, auto-enabled when API URL is set
     env_judge0_api_url = os.environ.get("LEARNHOUSE_JUDGE0_API_URL")
     env_judge0_client_id = os.environ.get("LEARNHOUSE_JUDGE0_CLIENT_ID")
     env_judge0_client_secret = os.environ.get("LEARNHOUSE_JUDGE0_CLIENT_SECRET")
@@ -524,9 +699,10 @@ def get_learnhouse_config() -> LearnHouseConfig:
         self_hosted=bool(self_hosted),
         cookie_config=cookie_config,
         content_delivery=content_delivery,
+        max_request_body_mb=int(max_request_body_mb),
     )
 
-    # Tenancy validation and deprecation warnings — only enforce in non-test
+    # Tenancy validation and deprecation warnings: only enforce in non-test
     # contexts so unit tests can construct configs with arbitrary values.
     _TESTING_TENANCY = os.environ.get("TESTING", "").lower() in ("true", "1", "yes")
     if not _TESTING_TENANCY:
@@ -557,7 +733,7 @@ def get_learnhouse_config() -> LearnHouseConfig:
                 )
 
         if tenancy == "single":
-            # In single mode the cookie domain is always host-only — operators
+            # In single mode the cookie domain is always host-only; operators
             # who set LEARNHOUSE_COOKIE_DOMAIN expecting cross-subdomain auth
             # will be surprised. Warn loudly.
             if env_cookie_domain:
@@ -585,6 +761,15 @@ def get_learnhouse_config() -> LearnHouseConfig:
     )
 
     # AI Config
+    env_atlas_model = os.environ.get("LEARNHOUSE_ATLAS_MODEL")
+    atlas_model = env_atlas_model or yaml_config.get("ai_config", {}).get(
+        "atlas_model"
+    )
+
+    atlas_thinking = os.environ.get("LEARNHOUSE_ATLAS_THINKING") or yaml_config.get(
+        "ai_config", {}
+    ).get("atlas_thinking")
+
     ai_config = AIConfig(
         is_ai_enabled=bool(is_ai_enabled),
         provider=ai_provider,
@@ -599,28 +784,67 @@ def get_learnhouse_config() -> LearnHouseConfig:
         gemini_api_key=gemini_api_key,
         image_model=ai_image_model,
         tts_model=ai_tts_model,
+        atlas_model=atlas_model,
+        atlas_thinking=atlas_thinking,
+    )
+
+    mcp_yaml = yaml_config.get("mcp_config", {}) or {}
+    mcp_config = MCPConfig(
+        enabled=_env_bool(
+            os.environ.get("LEARNHOUSE_MCP_ENABLED"), mcp_yaml.get("enabled", True)
+        ),
+        public_url=(
+            os.environ.get("LEARNHOUSE_MCP_PUBLIC_URL") or mcp_yaml.get("public_url") or None
+        ),
+        openai_apps_challenge=(
+            os.environ.get("LEARNHOUSE_MCP_OPENAI_APPS_CHALLENGE")
+            or mcp_yaml.get("openai_apps_challenge")
+            or None
+        ),
     )
 
     # Surface missing internal-service keys at boot rather than at first
-    # request — the per-endpoint handlers fail closed either way, but a
+    # request: the per-endpoint handlers fail closed either way, but a
     # 403 from a cron job is harder to diagnose than a startup log line.
     #
-    # These keys are SaaS-only — they secure RPC calls from the platform
+    # These keys are SaaS-only: they secure RPC calls from the platform
     # control plane (custom domains, plans, internal cron) to the per-tenant
     # backend. Self-hosted EE / OSS deployments don't run that control plane
     # and don't need them, so suppress the warning in those modes.
-    if not development_mode and saas_mode:
+    # Reported ONCE per process, as a single aggregated line. This block used to
+    # warn on every config load, which emitted the same two lines thousands of
+    # times a day and buried the one-shot warnings around them; a disabled
+    # Google audience check sat unnoticed in that noise. One loud line per
+    # process is what actually gets read.
+    global _LOGGED_MISSING_INTERNAL_KEYS
+    if not development_mode and saas_mode and not _LOGGED_MISSING_INTERNAL_KEYS:
+        _LOGGED_MISSING_INTERNAL_KEYS = True
         import logging as _cfg_log
         _log = _cfg_log.getLogger(__name__)
+
+        missing = []
         if not os.environ.get("CLOUD_INTERNAL_KEY"):
-            _log.warning(
-                "CLOUD_INTERNAL_KEY is not set. Internal endpoints "
-                "(custom domain sync, cloud_internal) will reject every request."
+            missing.append(
+                "CLOUD_INTERNAL_KEY (custom domain sync, cloud_internal plan writes)"
             )
         if not os.environ.get("LEARNHOUSE_PLATFORM_API_KEY"):
-            _log.warning(
-                "LEARNHOUSE_PLATFORM_API_KEY is not set. Platform endpoints "
-                "(packs internal_router) will reject every request."
+            missing.append(
+                "LEARNHOUSE_PLATFORM_API_KEY (pack activation, active-user overage billing)"
+            )
+        if not (
+            os.environ.get("LEARNHOUSE_GOOGLE_OAUTH_CLIENT_ID")
+            or os.environ.get("LEARNHOUSE_GOOGLE_CLIENT_ID")
+        ):
+            missing.append(
+                "LEARNHOUSE_GOOGLE_OAUTH_CLIENT_ID (Google OAuth audience "
+                "verification; absent means it is DISABLED, not merely unset)"
+            )
+        if missing:
+            _log.critical(
+                "SaaS deployment is missing %d required credential(s); the "
+                "features behind them fail silently until these are set: %s",
+                len(missing),
+                "; ".join(missing),
             )
 
     # Create LearnHouseConfig object
@@ -638,10 +862,12 @@ def get_learnhouse_config() -> LearnHouseConfig:
         database_config=database_config,
         security_config=SecurityConfig(auth_jwt_secret_key=auth_jwt_secret_key),
         ai_config=ai_config,
+        mcp_config=mcp_config,
         redis_config=RedisConfig(redis_connection_string=redis_connection_string),
         mailing_config=MailingConfig(
             email_provider=email_provider,
             system_email_address=system_email_address,
+            system_email_sender_name=system_email_sender_name,
             resend_api_key=resend_api_key,
             smtp_host=smtp_host,
             smtp_port=smtp_port,

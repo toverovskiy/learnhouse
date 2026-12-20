@@ -191,3 +191,88 @@ class TestCrossOrgRoleFallback:
             mock_request, alice.id, "create", "course_x", db
         )
         assert allowed is True
+
+
+class TestUsersOnlyIsOrgScoped:
+    """"Users Only" (public=false, no linked usergroup) means signed-in members
+    of the owning org, not every account on the deployment."""
+
+    @pytest.mark.asyncio
+    async def test_users_only_course_is_denied_to_another_orgs_member(
+        self, db, org, other_org, user_role, mock_request
+    ):
+        from src.security.rbac.resource_access import ResourceAccessChecker
+
+        outsider = _mk_user(db, uid=77, username="outsider", email="outsider@test.com")
+        _attach_role(db, user_id=outsider.id, org_id=other_org.id, role_id=user_role.id)
+
+        users_only = _mk_course(
+            db, cid=201, org_id=org.id, uuid="course_users_only", public=False
+        )
+
+        checker = ResourceAccessChecker(mock_request, db, outsider)
+        allowed = await checker._check_usergroup_membership(
+            users_only.course_uuid, is_public=False
+        )
+
+        assert allowed is False, (
+            "a signed-in member of another org must not reach a Users Only course"
+        )
+
+    @pytest.mark.asyncio
+    async def test_users_only_course_is_allowed_for_its_own_org_member(
+        self, db, org, user_role, mock_request
+    ):
+        from src.security.rbac.resource_access import ResourceAccessChecker
+
+        member = _mk_user(db, uid=78, username="insider", email="insider@test.com")
+        _attach_role(db, user_id=member.id, org_id=org.id, role_id=user_role.id)
+
+        users_only = _mk_course(
+            db, cid=202, org_id=org.id, uuid="course_users_only_own", public=False
+        )
+
+        checker = ResourceAccessChecker(mock_request, db, member)
+        allowed = await checker._check_usergroup_membership(
+            users_only.course_uuid, is_public=False
+        )
+
+        assert allowed is True, "the org's own member must still reach a Users Only course"
+
+
+class TestUserAccountsAreOrgScoped:
+    """A user row carries no org column, so the resource-org resolver answers
+    None for it. That used to fall into the placeholder branch, which loads every
+    role the caller holds anywhere, enough for an admin of one org to update or
+    delete an account belonging only to another."""
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_touch_a_user_from_another_org(
+        self, db, org, other_org, admin_role, mock_request
+    ):
+        alice = _mk_user(db, uid=51, username="alice_users", email="alice3@test.com")
+        _attach_role(db, user_id=alice.id, org_id=org.id, role_id=admin_role.id)
+
+        victim = _mk_user(db, uid=52, username="victim", email="victim@test.com")
+        _attach_role(db, user_id=victim.id, org_id=other_org.id, role_id=admin_role.id)
+
+        for action in ("update", "delete"):
+            allowed = await authorization_verify_based_on_roles(
+                mock_request, alice.id, action, victim.user_uuid, db
+            )
+            assert allowed is False, f"cross-org user {action} must be denied"
+
+    @pytest.mark.asyncio
+    async def test_admin_can_still_manage_a_user_in_a_shared_org(
+        self, db, org, admin_role, mock_request
+    ):
+        alice = _mk_user(db, uid=53, username="alice_shared", email="alice4@test.com")
+        _attach_role(db, user_id=alice.id, org_id=org.id, role_id=admin_role.id)
+
+        member = _mk_user(db, uid=54, username="member", email="member@test.com")
+        _attach_role(db, user_id=member.id, org_id=org.id, role_id=admin_role.id)
+
+        allowed = await authorization_verify_based_on_roles(
+            mock_request, alice.id, "update", member.user_uuid, db
+        )
+        assert allowed is True

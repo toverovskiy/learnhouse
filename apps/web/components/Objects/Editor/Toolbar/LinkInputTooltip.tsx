@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { CheckIcon, Cross2Icon } from '@radix-ui/react-icons'
+import { useTranslation } from 'react-i18next'
 
 interface LinkInputTooltipProps {
   onSave: (url: string) => void
@@ -8,6 +9,7 @@ interface LinkInputTooltipProps {
 }
 
 const LinkInputTooltip: React.FC<LinkInputTooltipProps> = ({ onSave, onCancel, currentUrl }) => {
+  const { t } = useTranslation()
   const [url, setUrl] = useState(currentUrl || '')
 
   useEffect(() => {
@@ -26,12 +28,12 @@ const LinkInputTooltip: React.FC<LinkInputTooltipProps> = ({ onSave, onCancel, c
   }
 
   return (
-    <div className="absolute top-full left-0 bg-white border border-gray-300/50 rounded-md shadow-sm p-2 mt-1" style={{ zIndex: 'var(--z-editor-bubble)' }}>
+    <div className="absolute top-full start-0 bg-white border border-gray-300/50 rounded-md shadow-sm p-2 mt-1" style={{ zIndex: 'var(--z-editor-bubble)' }}>
       <form onSubmit={handleSubmit} className="flex items-center gap-1">
         <input
           type="text"
-          aria-label="Enter URL"
-          placeholder="Enter URL"
+          aria-label={t('editor.toolbar.enter_url')}
+          placeholder={t('editor.toolbar.enter_url')}
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           autoFocus

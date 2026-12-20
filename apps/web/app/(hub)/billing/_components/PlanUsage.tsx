@@ -1,18 +1,10 @@
 'use client'
 import React, { useState } from 'react'
-import {
-  Boxes,
-  ExternalLink,
-  X,
-  Plus,
-  BookOpen,
-  Users,
-  ShieldCheck,
-  Sparkles,
-  Zap,
-} from 'lucide-react'
+import { Cube, ArrowSquareOut, X, Plus, BookOpen, Users, UserCheck, ShieldCheck, Lightning, HourglassMedium } from '@phosphor-icons/react'
+import { AIMark } from '@components/Objects/AI/AIBrand'
 import toast from 'react-hot-toast'
 import { useTranslation } from 'react-i18next'
+import { planName, planNameById, planNameByLabel, featureLabel, featureBadge, packLabel } from '../../_billing/planText'
 import {
   Dialog,
   DialogContent,
@@ -24,6 +16,7 @@ import {
   getCurrencySymbol,
   calcPrice,
   PACK_CATALOG,
+  PURCHASABLE_PACKS,
   getPackPrice,
   getPackCurrencySymbol,
   type PackCatalogEntry,
@@ -36,8 +29,16 @@ import {
   billingCancel,
   billingPackCheckout,
   type SubscriptionDetail,
+  type UpcomingInvoice,
+  type PastInvoice,
 } from '../_lib/billingClient'
+import type { OrgUsageResponse, ActiveUsersSummary } from '@services/orgs/usage'
 import UsageBar from './UsageBar'
+import BillingSummary from './BillingSummary'
+import InvoiceHistory from './InvoiceHistory'
+import DowngradePreview from '@components/Billing/DowngradePreview'
+import type { DowngradePreview as DowngradePreviewData } from '@services/orgs/planOverview'
+import { trialProgress, type OrgTrial } from '@services/plans/trial'
 
 interface PlanUsageProps {
   org: any
@@ -45,13 +46,22 @@ interface PlanUsageProps {
   isOrgActive: boolean
   subscription: SubscriptionDetail | null
   subLoading: boolean
-  usage: any
+  usage?: OrgUsageResponse
   usageError?: boolean
+  /** `GET /orgs/{id}/active-users`. Carries members_beyond_included, which the
+   *  usage payload omits. */
+  activeUsers?: ActiveUsersSummary
+  upcomingInvoice?: UpcomingInvoice | null
+  invoices?: PastInvoice[]
   aiCredits: any
   packsData: any
   priceOverrides?: PriceOverrides
   packPrices?: PackPrices
   planLimits?: PlanLimits
+  /** The free trial, when one is running (SaaS). */
+  trial?: OrgTrial | null
+  /** What a move to Free would change (shown before cancelling). */
+  downgradePreview?: DowngradePreviewData | null
   /** Open the plan-switch wizard. */
   onSwitch: () => void
   /** Re-fetch subscription/usage after a change. */
@@ -66,11 +76,16 @@ export default function PlanUsage({
   subLoading,
   usage,
   usageError,
+  activeUsers,
+  upcomingInvoice,
+  invoices,
   aiCredits,
   packsData,
   priceOverrides,
   packPrices,
   planLimits,
+  trial,
+  downgradePreview,
   onSwitch,
   onChanged,
 }: PlanUsageProps) {
@@ -79,11 +94,42 @@ export default function PlanUsage({
   const plan = rawPlan ? applyPlanLimits(rawPlan, planLimits) : undefined
 
   const [cancelLoading, setCancelLoading] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
   const [packLoading, setPackLoading] = useState<string | null>(null)
   const [disclaimerPack, setDisclaimerPack] = useState<PackCatalogEntry | null>(null)
 
   const features = usage?.features
   const activePacks: any[] = packsData?.active_packs ?? []
+
+  // Free is the only plan where a limit actually blocks anything. Paid plans
+  // allow overage and bill it (see check_limits_with_usage in the API), so
+  // showing them a red "limit reached" bar would be a lie.
+  const isFreePlan = currentPlanId === 'free'
+  const activeMembers = features?.active_members
+  const overageUnits = activeMembers?.overage_units ?? 0
+  const overageUsd = activeMembers?.overage_usd ?? 0
+
+  // Active-member billing only exists on SaaS paid plans: a free org cannot
+  // exceed its member cap, so it can never accrue an active-member charge.
+  const showActiveMembers =
+    !isFreePlan && usage?.mode === 'saas' && !!activeMembers
+
+  // The seats the plan itself includes, distinct from `members.limit`, which
+  // resolve_feature() may have raised via an override.
+  const includedMembers = features?.members?.plan_limit ?? activeUsers?.plan_limit
+  const includedMembersLabel =
+    includedMembers === undefined || includedMembers === 'unlimited' || includedMembers === 0
+      ? t('billing.unlimited_lower', { defaultValue: 'unlimited' })
+      : includedMembers.toLocaleString()
+
+  // Prefer the active-users endpoint: it ranks members by join date to work out
+  // who is actually beyond the included seats. Fall back to a plain subtraction
+  // when that request hasn't landed.
+  const membersBeyondPlan =
+    activeUsers?.members_beyond_included ??
+    (typeof includedMembers === 'number' && includedMembers > 0
+      ? Math.max(0, (features?.members?.usage ?? 0) - includedMembers)
+      : 0)
 
   const price = (() => {
     if (!plan || plan.monthlyPrice === 0) return 0
@@ -116,6 +162,7 @@ export default function PlanUsage({
     if (!org?.id) return
     setCancelLoading(true)
     try {
+      setConfirmCancel(false)
       await billingCancel({ orgId: org.id })
       toast.success(t('billing.cancel_success', { defaultValue: 'Subscription will be canceled at the end of the billing period.' }))
       onChanged()
@@ -158,7 +205,7 @@ export default function PlanUsage({
             onClick={handleManageBilling}
             className="flex items-center gap-2 px-4 py-2 bg-white border border-black/[0.08] text-black/60 rounded-xl text-[13px] font-semibold hover:bg-black/[0.03] transition-colors flex-shrink-0"
           >
-            <ExternalLink size={13} />
+            <ArrowSquareOut size={13} />
             {t('billing.billing', { defaultValue: 'Billing' })}
           </button>
         )}
@@ -172,7 +219,7 @@ export default function PlanUsage({
           </p>
           <button
             onClick={onSwitch}
-            className="text-[13px] font-bold px-3.5 py-1.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors flex-shrink-0 ml-4"
+            className="text-[13px] font-bold px-3.5 py-1.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors flex-shrink-0 ms-4"
           >
             {t('billing.upgrade', { defaultValue: 'Upgrade' })}
           </button>
@@ -186,14 +233,51 @@ export default function PlanUsage({
         </div>
       )}
 
+      {/* Free trial: days left, one action */}
+      {trial && !subscription && (
+        <div className="bg-white rounded-2xl nice-shadow overflow-hidden" data-testid="billing-trial">
+          <div className="px-6 py-6 flex items-center justify-between gap-6 flex-wrap">
+            <div className="flex items-center gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-violet-50 text-violet-600 flex items-center justify-center shrink-0">
+                <HourglassMedium size={20} weight="duotone" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[15px] font-bold text-black">
+                  {t('billing.trial.title', { plan: planNameById(t, trial.plan, trial.plan), count: trial.days_left })}
+                </p>
+                <p className="text-[13px] text-black/40 mt-0.5">{t('billing.trial.desc')}</p>
+                <div className="mt-2.5 h-1 w-48 max-w-full overflow-hidden rounded-full bg-black/[0.06]">
+                  <div className="h-full rounded-full bg-violet-500/80" style={{ width: `${trialProgress(trial)}%` }} />
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={onSwitch}
+              className="flex items-center gap-2 px-5 py-2.5 bg-black text-white rounded-xl text-[13px] font-semibold hover:bg-black/80 transition-colors flex-shrink-0"
+            >
+              <Cube size={14} />
+              {t('billing.trial.choose')}
+            </button>
+          </div>
+          {downgradePreview && (
+            <details className="border-t border-black/[0.05] px-6 py-4 group">
+              <summary className="cursor-pointer text-[13px] font-semibold text-black/60 hover:text-black">
+                {t('billing.trial.what_happens')}
+              </summary>
+              <DowngradePreview preview={downgradePreview} className="mt-3" />
+            </details>
+          )}
+        </div>
+      )}
+
       {/* Free plan upgrade prompt */}
-      {!subscription && !subLoading && currentPlanId === 'free' && (
+      {!trial && !subscription && !subLoading && currentPlanId === 'free' && (
         <div className="bg-white rounded-2xl nice-shadow overflow-hidden">
           <div className="px-6 py-6 flex items-center justify-between gap-6 flex-wrap">
             <div className="flex items-center gap-4">
               {plan && (
                 <span className={`inline-flex px-2.5 py-1 text-xs font-semibold rounded-md border ${plan.badge}`}>
-                  {plan.name}
+                  {planName(t, plan)}
                 </span>
               )}
               <div>
@@ -209,7 +293,7 @@ export default function PlanUsage({
               onClick={onSwitch}
               className="flex items-center gap-2 px-5 py-2.5 bg-black text-white rounded-xl text-[13px] font-semibold hover:bg-black/80 transition-colors flex-shrink-0"
             >
-              <Boxes size={14} />
+              <Cube size={14} />
               {t('billing.upgrade', { defaultValue: 'Upgrade' })}
             </button>
           </div>
@@ -217,13 +301,13 @@ export default function PlanUsage({
       )}
 
       {/* Non-Stripe managed plan (e.g. enterprise) */}
-      {!subscription && !subLoading && currentPlanId !== 'free' && (
+      {!trial && !subscription && !subLoading && currentPlanId !== 'free' && (
         <div className="bg-white rounded-2xl nice-shadow overflow-hidden">
           <div className="px-6 py-6 flex items-center justify-between gap-6 flex-wrap">
             <div className="flex items-center gap-4">
               {plan && (
                 <span className={`inline-flex px-2.5 py-1 text-xs font-semibold rounded-md border ${plan.badge}`}>
-                  {plan.name}
+                  {planName(t, plan)}
                 </span>
               )}
               <div>
@@ -278,7 +362,7 @@ export default function PlanUsage({
             <div className="px-5 py-5 space-y-4">
               {plan && (
                 <span className={`inline-flex px-2.5 py-1 text-xs font-semibold rounded-md border ${plan.badge}`}>
-                  {plan.name}
+                  {planName(t, plan)}
                 </span>
               )}
               <div className="flex items-baseline gap-1">
@@ -286,7 +370,7 @@ export default function PlanUsage({
                   {getCurrencySymbol(currentPlanId, priceOverrides)}
                   {price}
                 </span>
-                <span className="text-sm font-medium text-black/30">/mo</span>
+                <span className="text-sm font-medium text-black/30">{t('billing.pricing.per_month')}</span>
               </div>
               <p className="text-[11px] text-black/30 font-medium">
                 {subscription.billing === 'annual'
@@ -299,13 +383,14 @@ export default function PlanUsage({
                 onClick={onSwitch}
                 className="flex items-center gap-1.5 text-[12px] font-semibold text-black/50 hover:text-black/70 transition-colors"
               >
-                <Boxes size={12} />
+                <Cube size={12} />
                 {t('billing.change_plan', { defaultValue: 'Change plan' })}
               </button>
               {!subscription.cancelAtPeriodEnd && currentPlanId !== 'free' && (
                 <button
-                  onClick={handleCancelSubscription}
+                  onClick={() => setConfirmCancel(true)}
                   disabled={cancelLoading}
+                  data-testid="billing-cancel-plan"
                   className="flex items-center gap-1.5 text-[12px] font-medium text-red-400 hover:text-red-600 transition-colors"
                 >
                   <X size={12} />
@@ -337,7 +422,7 @@ export default function PlanUsage({
                     ? t('billing.access_until', { defaultValue: 'Access until' })
                     : t('billing.next_payment', { defaultValue: 'Next payment' })}
                 </p>
-                <p className="mt-1 text-sm font-semibold text-black">{periodEnd ?? '—'}</p>
+                <p className="mt-1 text-sm font-semibold text-black">{periodEnd ?? 'n/a'}</p>
               </div>
               <div>
                 <p className="text-[11px] font-semibold text-black/30 uppercase tracking-wider">
@@ -356,10 +441,10 @@ export default function PlanUsage({
               <div className="px-5 py-4 border-b border-black/[0.05]">
                 <div className="flex items-center gap-2">
                   <p className="text-xs font-semibold text-black/35 uppercase tracking-wider">
-                    {t('billing.included_in', { defaultValue: `Included in ${plan.name}`, plan: plan.name })}
+                    {t('billing.included_in', { defaultValue: `Included in ${plan.name}`, plan: planName(t, plan) })}
                   </p>
                   {plan.inheritsFrom && (
-                    <span className="text-[10px] font-medium text-black/25">+ {plan.inheritsFrom}</span>
+                    <span className="text-[10px] font-medium text-black/25">+ {planNameByLabel(t, plan.inheritsFrom)}</span>
                   )}
                 </div>
               </div>
@@ -370,8 +455,8 @@ export default function PlanUsage({
                       key={f.label}
                       className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium text-black/45 bg-black/[0.03] rounded-md"
                     >
-                      {f.label}
-                      {f.badge ? ` · ${f.badge}` : ''}
+                      {featureLabel(t, f)}
+                      {f.badge ? ` · ${featureBadge(t, f)}` : ''}
                     </span>
                   ))}
                 </div>
@@ -381,46 +466,114 @@ export default function PlanUsage({
         </div>
       )}
 
+      {/* Next invoice */}
+      <BillingSummary
+        invoice={upcomingInvoice ?? null}
+        accruingUsd={overageUsd}
+        hasActivePacks={activePacks.length > 0}
+      />
+
       {/* Usage breakdown */}
       <div className="bg-white rounded-2xl nice-shadow overflow-hidden">
         <div className="px-6 py-5 border-b border-black/[0.05]">
           <h2 className="font-bold text-base tracking-tight text-black">
             {t('billing.usage', { defaultValue: 'Usage' })}
           </h2>
+          <p className="text-[11px] text-black/35 font-medium mt-0.5">
+            {isFreePlan
+              ? t('billing.usage_subtitle_free', {
+                  defaultValue: 'Free plans are capped. Upgrade to go past a limit.',
+                })
+              : t('billing.usage_subtitle_paid', {
+                  defaultValue:
+                    'Your plan includes these amounts. Going past the member limit is allowed and billed; nothing is blocked.',
+                })}
+          </p>
         </div>
         <div>
           {features ? (
-            <div className="flex items-stretch flex-wrap md:flex-nowrap">
-              <div className="flex-1 min-w-[200px] px-6 py-6">
+            // gap-px over a tinted background paints the hairlines between
+            // cells, so dividers stay correct however the grid wraps.
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-px bg-black/[0.06]">
+              <div className="px-6 py-6 bg-white">
                 <UsageBar
                   label={t('billing.courses', { defaultValue: 'Courses' })}
                   icon={<BookOpen size={14} className="text-blue-600" />}
                   usage={features.courses.usage}
                   limit={features.courses.limit}
                   color="bg-blue-50"
+                  soft={!isFreePlan}
                 />
               </div>
-              <div className="w-px bg-black/[0.06]" />
-              <div className="flex-1 min-w-[200px] px-6 py-6">
+
+              <div className="px-6 py-6 bg-white">
                 <UsageBar
                   label={t('billing.members', { defaultValue: 'Members' })}
                   icon={<Users size={14} className="text-violet-600" />}
                   usage={features.members.usage}
                   limit={features.members.limit}
                   color="bg-violet-50"
+                  soft={!isFreePlan}
+                  footer={
+                    isFreePlan ? undefined : (
+                      <p className="text-[11px] font-medium text-black/30">
+                        {membersBeyondPlan > 0
+                          ? t('billing.members_beyond_plan', {
+                              defaultValue: `${includedMembersLabel} included · ${membersBeyondPlan} beyond your plan`,
+                              included: includedMembersLabel,
+                              beyond: membersBeyondPlan,
+                            })
+                          : t('billing.members_within_plan', {
+                              defaultValue: `${includedMembersLabel} included in your plan`,
+                              included: includedMembersLabel,
+                            })}
+                      </p>
+                    )
+                  }
                 />
-                {features.members.purchased > 0 && (
-                  <p className="text-[10px] text-black/25 font-medium mt-1">
-                    {t('billing.plan_plus_purchased', {
-                      defaultValue: `Plan: ${features.members.plan_limit} + Purchased: ${features.members.purchased}`,
-                      plan: features.members.plan_limit,
-                      purchased: features.members.purchased,
+                <p className="text-[10px] text-black/25 font-medium mt-1.5">
+                  {t('billing.members_hint', {
+                    defaultValue: 'Everyone who has joined your organization.',
+                  })}
+                </p>
+              </div>
+
+              {showActiveMembers && (
+                <div className="px-6 py-6 bg-white">
+                  <UsageBar
+                    label={t('billing.active_members', { defaultValue: 'Active members' })}
+                    icon={<UserCheck size={14} className="text-emerald-600" />}
+                    usage={activeMembers.usage}
+                    limit={activeMembers.limit}
+                    color="bg-emerald-50"
+                    soft
+                    footer={
+                      overageUnits > 0 ? (
+                        <p className="text-[11px] font-semibold text-amber-700">
+                          {t('billing.overage_this_month', {
+                            defaultValue: `$${overageUsd} this month so far`,
+                            amount: overageUsd,
+                          })}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] font-medium text-black/30">
+                          {t('billing.no_extra_charges', {
+                            defaultValue: 'No extra charges this month',
+                          })}
+                        </p>
+                      )
+                    }
+                  />
+                  <p className="text-[10px] text-black/25 font-medium mt-1.5 leading-relaxed">
+                    {t('billing.active_members_hint', {
+                      defaultValue: `Counted when a member is active on 2+ days this month. The ${includedMembersLabel} seats your plan includes are free; you're billed $1/month for each active member beyond them.`,
+                      included: includedMembersLabel,
                     })}
                   </p>
-                )}
-              </div>
-              <div className="w-px bg-black/[0.06]" />
-              <div className="flex-1 min-w-[200px] px-6 py-6">
+                </div>
+              )}
+
+              <div className="px-6 py-6 bg-white">
                 <UsageBar
                   label={t('billing.admin_seats', { defaultValue: 'Admin seats' })}
                   icon={<ShieldCheck size={14} className="text-amber-600" />}
@@ -428,29 +581,40 @@ export default function PlanUsage({
                   limit={features.admin_seats.limit}
                   color="bg-amber-50"
                 />
+                <p className="text-[10px] text-black/25 font-medium mt-1.5">
+                  {t('billing.admin_seats_hint', {
+                    defaultValue: 'Members who can access the dashboard. A subset of your members.',
+                  })}
+                </p>
               </div>
+
               {aiCredits && (aiCredits.total_credits === 'unlimited' || aiCredits.total_credits > 0) && (
-                <>
-                  <div className="w-px bg-black/[0.06]" />
-                  <div className="flex-1 min-w-[200px] px-6 py-6">
-                    <UsageBar
-                      label={t('billing.ai_credits', { defaultValue: 'AI Credits' })}
-                      icon={<Sparkles size={14} className="text-violet-600" />}
-                      usage={aiCredits.used_credits}
-                      limit={aiCredits.total_credits === 'unlimited' ? 'unlimited' : aiCredits.total_credits}
-                      color="bg-violet-50"
-                    />
-                    {aiCredits.purchased_credits > 0 && (
-                      <p className="text-[10px] text-black/25 font-medium mt-1">
-                        {t('billing.base_plus_purchased', {
-                          defaultValue: `Base: ${aiCredits.base_credits.toLocaleString()} + Purchased: ${aiCredits.purchased_credits.toLocaleString()}`,
-                          base: aiCredits.base_credits.toLocaleString(),
-                          purchased: aiCredits.purchased_credits.toLocaleString(),
-                        })}
-                      </p>
-                    )}
-                  </div>
-                </>
+                <div className="px-6 py-6 bg-white">
+                  <UsageBar
+                    label={t('billing.ai_credits', { defaultValue: 'AI Credits' })}
+                    icon={<AIMark size={16} alt="" />}
+                    usage={aiCredits.used_credits}
+                    limit={aiCredits.total_credits === 'unlimited' ? 'unlimited' : aiCredits.total_credits}
+                    color="bg-violet-50"
+                  />
+                  {aiCredits.purchased_credits > 0 && (
+                    <p className="text-[10px] text-black/25 font-medium mt-1">
+                      {t('billing.base_plus_purchased', {
+                        defaultValue: `Base: ${aiCredits.base_credits.toLocaleString()} + Purchased: ${aiCredits.purchased_credits.toLocaleString()}`,
+                        base: aiCredits.base_credits.toLocaleString(),
+                        purchased: aiCredits.purchased_credits.toLocaleString(),
+                      })}
+                    </p>
+                  )}
+                  {periodEnd && (
+                    <p className="text-[10px] text-black/25 font-medium mt-1.5">
+                      {t('billing.credits_reset_on', {
+                        defaultValue: `Resets on ${periodEnd}`,
+                        date: periodEnd,
+                      })}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           ) : usageError ? (
@@ -474,18 +638,18 @@ export default function PlanUsage({
       </div>
 
       {/* Add-ons (paid plans only) */}
-      {!subLoading && currentPlanId !== 'free' && (
+      {!subLoading && currentPlanId !== 'free' && (activePacks.length > 0 || PURCHASABLE_PACKS.length > 0) && (
         <div className="bg-white rounded-2xl nice-shadow overflow-hidden">
           <div className="px-6 py-5 border-b border-black/[0.05]">
             <h2 className="font-bold text-base tracking-tight text-black">
               {t('billing.addons', { defaultValue: 'Add-ons' })}
             </h2>
             <p className="text-[11px] text-black/35 font-medium mt-0.5">
-              {t('billing.addons_subtitle', { defaultValue: 'Purchase additional AI credits or member seats as monthly subscriptions.' })}
+              {t('billing.addons_subtitle', { defaultValue: 'Purchase additional AI credits as monthly subscriptions.' })}
             </p>
           </div>
           <div className="px-6 py-6 space-y-6">
-            {/* Active add-ons — read-only (no pack-detail/cancel route in v1) */}
+            {/* Active add-ons, read-only (no pack-detail/cancel route in v1) */}
             {activePacks.length > 0 &&
               (() => {
                 const grouped = activePacks.reduce((acc: Record<string, any[]>, pack: any) => {
@@ -509,7 +673,7 @@ export default function PlanUsage({
                               <div className="flex items-center gap-3">
                                 <div className={`p-1.5 rounded-lg ${isAI ? 'bg-violet-50' : 'bg-emerald-50'}`}>
                                   {isAI ? (
-                                    <Zap size={14} className="text-violet-600" />
+                                    <Lightning size={14} className="text-violet-600" />
                                   ) : (
                                     <Users size={14} className="text-emerald-600" />
                                   )}
@@ -545,6 +709,7 @@ export default function PlanUsage({
               })()}
 
             {/* Available add-ons */}
+            {PURCHASABLE_PACKS.length > 0 && (
             <div className="space-y-3">
               {activePacks.length > 0 && (
                 <p className="text-[11px] font-semibold uppercase tracking-widest text-black/25">
@@ -552,7 +717,7 @@ export default function PlanUsage({
                 </p>
               )}
               <div className="grid md:grid-cols-2 gap-3">
-                {PACK_CATALOG.map((pack) => (
+                {PURCHASABLE_PACKS.map((pack) => (
                   <div
                     key={pack.id}
                     className="flex items-center justify-between rounded-2xl bg-white nice-shadow px-4 py-3 hover:shadow-md transition-shadow"
@@ -560,13 +725,13 @@ export default function PlanUsage({
                     <div className="flex items-center gap-3">
                       <div className={`p-1.5 rounded-lg ${pack.type === 'ai_credits' ? 'bg-violet-50' : 'bg-emerald-50'}`}>
                         {pack.type === 'ai_credits' ? (
-                          <Zap size={14} className="text-violet-600" />
+                          <Lightning size={14} className="text-violet-600" />
                         ) : (
                           <Users size={14} className="text-emerald-600" />
                         )}
                       </div>
                       <div>
-                        <p className="text-[13px] font-semibold text-black">{pack.label}</p>
+                        <p className="text-[13px] font-semibold text-black">{packLabel(t, pack)}</p>
                         <p className="text-[11px] text-black/30 font-medium">
                           {getPackCurrencySymbol(pack.id, packPrices, priceOverrides)}
                           {getPackPrice(pack.id, packPrices)}/mo {t('billing.per_pack', { defaultValue: 'per pack' })}
@@ -589,9 +754,55 @@ export default function PlanUsage({
                 ))}
               </div>
             </div>
+            )}
           </div>
         </div>
       )}
+
+      {/* Invoice history */}
+      <div id="billing-invoices" className="scroll-mt-6">
+        <InvoiceHistory invoices={invoices ?? []} />
+      </div>
+
+      {/* Cancel: what changes, before it happens */}
+      <Dialog open={confirmCancel} onOpenChange={(o) => !cancelLoading && setConfirmCancel(o)}>
+        <DialogContent className="max-w-lg p-0">
+          <div className="px-6 py-5 space-y-4" data-testid="cancel-dialog">
+            <DialogTitle asChild>
+              <p className="text-[15px] font-bold text-black">
+                {t('billing.cancel_flow.title', { plan: plan ? planName(t, plan) : currentPlanId })}
+              </p>
+            </DialogTitle>
+            <p className="text-[13px] text-black/50">
+              {periodEnd
+                ? t('billing.cancel_flow.until', { date: periodEnd })
+                : t('billing.cancel_flow.until_unknown')}
+            </p>
+            {downgradePreview ? (
+              <DowngradePreview preview={downgradePreview} />
+            ) : (
+              <p className="text-[13px] text-black/50">{t('billing.downgrade_preview.nothing_deleted')}</p>
+            )}
+            <p className="text-[12px] text-black/40">{t('billing.cancel_flow.restore')}</p>
+          </div>
+          <div className="px-6 py-4 border-t border-black/[0.05] flex flex-wrap justify-end gap-2">
+            <button
+              onClick={() => setConfirmCancel(false)}
+              className="px-4 py-2 rounded-xl text-[13px] font-semibold bg-black text-white hover:bg-black/80 transition-colors"
+            >
+              {t('billing.cancel_flow.keep', { plan: plan ? planName(t, plan) : currentPlanId })}
+            </button>
+            <button
+              onClick={handleCancelSubscription}
+              disabled={cancelLoading}
+              className="px-4 py-2 rounded-xl text-[13px] font-semibold text-red-600 hover:bg-red-50 transition-colors"
+              data-testid="cancel-confirm"
+            >
+              {cancelLoading ? t('billing.canceling_ellipsis', { defaultValue: 'Canceling...' }) : t('billing.cancel_flow.confirm')}
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Disclaimer modal */}
       <Dialog open={!!disclaimerPack} onOpenChange={(o) => !o && setDisclaimerPack(null)}>
@@ -603,14 +814,14 @@ export default function PlanUsage({
                   <div className="flex items-center gap-3">
                     <div className={`p-2 rounded-xl ${disclaimerPack.type === 'ai_credits' ? 'bg-violet-50' : 'bg-emerald-50'}`}>
                       {disclaimerPack.type === 'ai_credits' ? (
-                        <Zap size={18} className="text-violet-600" />
+                        <Lightning size={18} className="text-violet-600" />
                       ) : (
                         <Users size={18} className="text-emerald-600" />
                       )}
                     </div>
                     <div>
                       <p className="text-[15px] font-bold text-black">
-                        {t('billing.add_pack', { defaultValue: `Add ${disclaimerPack.label}`, pack: disclaimerPack.label })}
+                        {t('billing.add_pack', { defaultValue: `Add ${disclaimerPack.label}`, pack: packLabel(t, disclaimerPack) })}
                       </p>
                       <p className="text-[13px] text-black/40 mt-0.5 font-normal">
                         {getPackCurrencySymbol(disclaimerPack.id, packPrices, priceOverrides)}
@@ -627,15 +838,10 @@ export default function PlanUsage({
                   <ul className="space-y-1.5">
                     <li className="text-[12px] text-black/60 flex items-start gap-2">
                       <span className="text-emerald-500 mt-0.5">&#10003;</span>
-                      {disclaimerPack.type === 'ai_credits'
-                        ? t('billing.pack_ai_desc', {
-                            defaultValue: `${disclaimerPack.quantity.toLocaleString()} additional AI credits added to your organization`,
-                            quantity: disclaimerPack.quantity.toLocaleString(),
-                          })
-                        : t('billing.pack_seats_desc', {
-                            defaultValue: `${disclaimerPack.quantity.toLocaleString()} additional member seats for your organization`,
-                            quantity: disclaimerPack.quantity.toLocaleString(),
-                          })}
+                      {t('billing.pack_ai_desc', {
+                        defaultValue: `${disclaimerPack.quantity.toLocaleString()} additional AI credits added to your organization`,
+                        quantity: disclaimerPack.quantity.toLocaleString(),
+                      })}
                     </li>
                     <li className="text-[12px] text-black/60 flex items-start gap-2">
                       <span className="text-emerald-500 mt-0.5">&#10003;</span>
@@ -643,7 +849,7 @@ export default function PlanUsage({
                     </li>
                     <li className="text-[12px] text-black/60 flex items-start gap-2">
                       <span className="text-emerald-500 mt-0.5">&#10003;</span>
-                      {t('billing.pack_cancel_anytime', { defaultValue: 'Cancel anytime — stays active until end of billing period' })}
+                      {t('billing.pack_cancel_anytime', { defaultValue: 'Cancel anytime; stays active until end of billing period' })}
                     </li>
                     {disclaimerPack.type === 'ai_credits' && (
                       <li className="text-[12px] text-black/60 flex items-start gap-2">
@@ -669,21 +875,6 @@ export default function PlanUsage({
                     </p>
                   </div>
                 )}
-                {features && disclaimerPack.type === 'member_seats' && (
-                  <div className="bg-black/[0.02] rounded-xl px-4 py-3">
-                    <p className="text-[11px] font-semibold text-black/40 uppercase tracking-wider mb-1.5">
-                      {t('billing.after_purchase', { defaultValue: 'After purchase' })}
-                    </p>
-                    <p className="text-[13px] font-semibold text-black">
-                      {t('billing.members', { defaultValue: 'Member seats' })}:{' '}
-                      {features.members.limit === 'unlimited' ? t('billing.unlimited', { defaultValue: 'Unlimited' }) : features.members.limit.toLocaleString()}
-                      <span className="text-emerald-600">
-                        {' '}
-                        → {features.members.limit === 'unlimited' ? t('billing.unlimited', { defaultValue: 'Unlimited' }) : (Number(features.members.limit) + disclaimerPack.quantity).toLocaleString()}
-                      </span>
-                    </p>
-                  </div>
-                )}
 
                 <p className="text-[11px] text-black/30 font-medium">
                   {t('billing.pack_redirect_notice', { defaultValue: "You'll be redirected to Stripe to complete payment. You can purchase multiple packs of the same type." })}
@@ -700,7 +891,7 @@ export default function PlanUsage({
                   onClick={handleConfirmPurchase}
                   className="flex items-center gap-2 px-5 py-2 bg-black text-white rounded-xl text-[13px] font-semibold hover:bg-black/80 transition-colors"
                 >
-                  <ExternalLink size={13} />
+                  <ArrowSquareOut size={13} />
                   {t('billing.continue_to_payment', { defaultValue: 'Continue to payment' })}
                 </button>
               </div>

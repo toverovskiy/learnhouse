@@ -1,63 +1,137 @@
 import {
-  AlertCircle,
-  BadgeHelp,
+  ArrowsClockwise,
+  ArrowsSplit,
+  Books,
+  BracketsCurly,
+  CalendarDots,
+  CaretCircleDown,
+  CheckCircle,
   Code,
-  CodeSquare,
-  Cuboid,
-  FileText,
+  CodeBlock,
+  Cube,
+  CursorClick,
+  FilePdf,
+  FloppyDisk,
   Globe,
-  GitBranch,
   Headphones,
-  Heading1,
-  Heading2,
-  Heading3,
-  Heading4,
-  Heading5,
-  Heading6,
-  ImagePlus,
-  List,
-  ListOrdered,
-  MousePointerClick,
-  Pilcrow,
-  RotateCw,
+  Image as ImageIcon,
+  Info,
+  Layout,
+  Lightbulb,
+  ListBullets,
+  ListNumbers,
+  Minus,
+  Paragraph,
+  PuzzlePiece,
+  SealQuestion,
   Sigma,
+  SplitHorizontal,
   Table,
-  Tags,
+  Tag,
+  TextHFive,
+  TextHFour,
+  TextHOne,
+  TextHSix,
+  TextHThree,
+  TextHTwo,
   User,
-  Video,
-} from 'lucide-react'
-import Image from 'next/image'
-import lrnaiIcon from 'public/lrnai_icon.png'
+  UsersThree,
+  VideoCamera,
+  Warning,
+  XCircle,
+} from '@phosphor-icons/react'
+import { AIMark } from '@components/Objects/AI/AIBrand'
 import { SiYoutube } from '@icons-pack/react-simple-icons'
 import { SlashCommandItem, SlashCommandCategory } from './types'
 import React from 'react'
+import i18n from '@/lib/i18n'
 import { searchMatchesAny, normalizeForSearch } from '@/lib/search/normalize'
+import { EDITOR_EVENTS, emitEditorEvent } from '../../Templates/templateContent'
+import { presetById } from '../Dynamic/dynamicRules'
+import { requestAIEditor } from '../../AI/aiEditorBridge'
+import { experienceRegistry, insertExperience } from '../Experiences/registry'
+import { plusSlashItems } from '../Plus/slashItems'
 
-export const categoryLabels: Record<SlashCommandCategory, string> = {
-  text: 'Text',
-  media: 'Media',
-  interactive: 'Interactive',
-  callouts: 'Callouts',
-  ui: 'UI Elements',
-  tables: 'Tables',
+/** Slash items for the Experiences family, built from its registry. */
+const experienceSlashCommands: SlashCommandItem[] = experienceRegistry.map((entry) => {
+  const Icon = entry.icon
+  return {
+    id: entry.slashId,
+    title: entry.title,
+    description: entry.description,
+    titleKey: entry.titleKey,
+    descriptionKey: entry.descriptionKey,
+    icon: <Icon size={17} />,
+    category: 'experiences',
+    keywords: entry.keywords,
+    command: (editor) => {
+      insertExperience(editor, entry, i18n.t.bind(i18n))
+    },
+  }
+})
+
+export const categoryLabelKeys: Record<SlashCommandCategory, string> = {
+  text: 'editor.slash_menu.categories.text',
+  media: 'editor.slash_menu.categories.media',
+  interactive: 'editor.slash_menu.categories.interactive',
+  experiences: 'editor.experiences.category',
+  callouts: 'editor.slash_menu.categories.callouts',
+  dynamic: 'editor.slash_menu.categories.dynamic',
+  ui: 'editor.slash_menu.categories.ui',
+  tables: 'editor.slash_menu.categories.tables',
+  layout: 'editor.slash_menu.categories.layout',
+  data: 'editor.slash_menu.categories.data',
 }
 
 export const categoryOrder: SlashCommandCategory[] = [
   'text',
   'media',
   'interactive',
+  'experiences',
   'callouts',
+  'dynamic',
+  'layout',
+  'data',
   'ui',
   'tables',
 ]
 
-export const slashCommands: SlashCommandItem[] = [
+const baseSlashCommands: SlashCommandItem[] = [
+  // AI Editor: opens the AI panel (same engine as the selection menu's AI)
+  {
+    id: 'aiAsk',
+    title: 'Ask AI',
+    description: 'Open the AI Editor for this page',
+    titleKey: 'editor.ai_editor_v2.slash.ask_title',
+    descriptionKey: 'editor.ai_editor_v2.slash.ask_description',
+    icon: <AIMark size={18} alt="" />,
+    category: 'text',
+    keywords: ['ai', 'assistant', 'atlas', 'write', 'help', 'ask'],
+    command: () => requestAIEditor({ action: 'open', compose: true }),
+    requiredPlan: 'standard',
+    aiFeature: 'ai_editor',
+  },
+  {
+    id: 'aiContinue',
+    title: 'Continue writing',
+    description: 'Let AI write the next paragraphs',
+    titleKey: 'editor.ai_editor_v2.slash.continue_title',
+    descriptionKey: 'editor.ai_editor_v2.slash.continue_description',
+    icon: <AIMark size={18} alt="" />,
+    category: 'text',
+    keywords: ['ai', 'continue', 'write', 'generate', 'draft'],
+    command: () => requestAIEditor({ action: 'continue' }),
+    requiredPlan: 'standard',
+    aiFeature: 'ai_editor',
+  },
   // Text category
   {
     id: 'paragraph',
     title: 'Paragraph',
     description: 'Plain text paragraph',
-    icon: <Pilcrow size={18} />,
+    titleKey: 'editor.slash_menu.items.paragraph.title',
+    descriptionKey: 'editor.slash_menu.items.paragraph.description',
+    icon: <Paragraph size={17} />,
     category: 'text',
     keywords: ['paragraph', 'text', 'plain', 'normal'],
     command: (editor) => {
@@ -68,7 +142,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'heading1',
     title: 'Heading 1',
     description: 'Large section heading',
-    icon: <Heading1 size={18} />,
+    titleKey: 'editor.slash_menu.items.heading1.title',
+    descriptionKey: 'editor.slash_menu.items.heading1.description',
+    icon: <TextHOne size={17} />,
     category: 'text',
     keywords: ['heading', 'h1', 'title', 'large'],
     command: (editor) => {
@@ -79,7 +155,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'heading2',
     title: 'Heading 2',
     description: 'Medium section heading',
-    icon: <Heading2 size={18} />,
+    titleKey: 'editor.slash_menu.items.heading2.title',
+    descriptionKey: 'editor.slash_menu.items.heading2.description',
+    icon: <TextHTwo size={17} />,
     category: 'text',
     keywords: ['heading', 'h2', 'subtitle', 'medium'],
     command: (editor) => {
@@ -90,7 +168,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'heading3',
     title: 'Heading 3',
     description: 'Small section heading',
-    icon: <Heading3 size={18} />,
+    titleKey: 'editor.slash_menu.items.heading3.title',
+    descriptionKey: 'editor.slash_menu.items.heading3.description',
+    icon: <TextHThree size={17} />,
     category: 'text',
     keywords: ['heading', 'h3', 'small'],
     command: (editor) => {
@@ -101,7 +181,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'heading4',
     title: 'Heading 4',
     description: 'Section heading level 4',
-    icon: <Heading4 size={18} />,
+    titleKey: 'editor.slash_menu.items.heading4.title',
+    descriptionKey: 'editor.slash_menu.items.heading4.description',
+    icon: <TextHFour size={17} />,
     category: 'text',
     keywords: ['heading', 'h4'],
     command: (editor) => {
@@ -112,7 +194,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'heading5',
     title: 'Heading 5',
     description: 'Section heading level 5',
-    icon: <Heading5 size={18} />,
+    titleKey: 'editor.slash_menu.items.heading5.title',
+    descriptionKey: 'editor.slash_menu.items.heading5.description',
+    icon: <TextHFive size={17} />,
     category: 'text',
     keywords: ['heading', 'h5'],
     command: (editor) => {
@@ -123,7 +207,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'heading6',
     title: 'Heading 6',
     description: 'Section heading level 6',
-    icon: <Heading6 size={18} />,
+    titleKey: 'editor.slash_menu.items.heading6.title',
+    descriptionKey: 'editor.slash_menu.items.heading6.description',
+    icon: <TextHSix size={17} />,
     category: 'text',
     keywords: ['heading', 'h6'],
     command: (editor) => {
@@ -134,7 +220,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'bulletList',
     title: 'Bullet List',
     description: 'Unordered list with bullet points',
-    icon: <List size={18} />,
+    titleKey: 'editor.slash_menu.items.bullet_list.title',
+    descriptionKey: 'editor.slash_menu.items.bullet_list.description',
+    icon: <ListBullets size={17} />,
     category: 'text',
     keywords: ['bullet', 'list', 'unordered', 'ul'],
     command: (editor) => {
@@ -145,7 +233,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'orderedList',
     title: 'Ordered List',
     description: 'Numbered list',
-    icon: <ListOrdered size={18} />,
+    titleKey: 'editor.slash_menu.items.ordered_list.title',
+    descriptionKey: 'editor.slash_menu.items.ordered_list.description',
+    icon: <ListNumbers size={17} />,
     category: 'text',
     keywords: ['ordered', 'list', 'numbered', 'ol'],
     command: (editor) => {
@@ -156,11 +246,27 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'codeBlock',
     title: 'Code Block',
     description: 'Code snippet with syntax highlighting',
-    icon: <Code size={18} />,
+    titleKey: 'editor.slash_menu.items.code_block.title',
+    descriptionKey: 'editor.slash_menu.items.code_block.description',
+    icon: <Code size={17} />,
     category: 'text',
     keywords: ['code', 'snippet', 'programming', 'syntax'],
     command: (editor) => {
       editor.chain().focus().toggleCodeBlock().run()
+    },
+  },
+
+  {
+    id: 'toggle',
+    title: 'Toggle',
+    description: 'Collapsible section learners open',
+    titleKey: 'editor.blocks_v2.slash.toggle.title',
+    descriptionKey: 'editor.blocks_v2.slash.toggle.description',
+    icon: <CaretCircleDown size={17} />,
+    category: 'text',
+    keywords: ['toggle', 'collapse', 'collapsible', 'details', 'accordion', 'spoiler', 'hint', 'solution', 'expand'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'toggleBlock', attrs: { summary: '' }, content: [{ type: 'paragraph' }] }).run()
     },
   },
 
@@ -169,7 +275,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'image',
     title: 'Image',
     description: 'Upload or embed an image',
-    icon: <ImagePlus size={18} />,
+    titleKey: 'editor.slash_menu.items.image.title',
+    descriptionKey: 'editor.slash_menu.items.image.description',
+    icon: <ImageIcon size={17} />,
     category: 'media',
     keywords: ['image', 'picture', 'photo', 'upload'],
     command: (editor) => {
@@ -180,7 +288,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'video',
     title: 'Video',
     description: 'Upload or embed a video',
-    icon: <Video size={18} />,
+    titleKey: 'editor.slash_menu.items.video.title',
+    descriptionKey: 'editor.slash_menu.items.video.description',
+    icon: <VideoCamera size={17} />,
     category: 'media',
     keywords: ['video', 'movie', 'upload', 'embed'],
     command: (editor) => {
@@ -191,7 +301,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'externalVideo',
     title: 'External Video',
     description: 'Link to a video with a custom cover',
-    icon: <Video size={18} />,
+    titleKey: 'editor.slash_menu.items.external_video.title',
+    descriptionKey: 'editor.slash_menu.items.external_video.description',
+    icon: <VideoCamera size={17} />,
     category: 'media',
     keywords: ['external', 'video', 'link', 'cover', 'yandex', 'disk'],
     command: (editor) => {
@@ -202,6 +314,8 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'youtube',
     title: 'YouTube',
     description: 'Embed a YouTube video',
+    titleKey: 'editor.slash_menu.items.youtube.title',
+    descriptionKey: 'editor.slash_menu.items.youtube.description',
     icon: <SiYoutube size={18} />,
     category: 'media',
     keywords: ['youtube', 'video', 'embed', 'stream'],
@@ -213,7 +327,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'pdf',
     title: 'PDF',
     description: 'Embed a PDF document',
-    icon: <FileText size={18} />,
+    titleKey: 'editor.slash_menu.items.pdf.title',
+    descriptionKey: 'editor.slash_menu.items.pdf.description',
+    icon: <FilePdf size={17} />,
     category: 'media',
     keywords: ['pdf', 'document', 'file', 'embed'],
     command: (editor) => {
@@ -224,11 +340,26 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'audio',
     title: 'Audio',
     description: 'Upload audio or embed a podcast',
-    icon: <Headphones size={18} />,
+    titleKey: 'editor.slash_menu.items.audio.title',
+    descriptionKey: 'editor.slash_menu.items.audio.description',
+    icon: <Headphones size={17} />,
     category: 'media',
     keywords: ['audio', 'music', 'sound', 'podcast', 'mp3', 'episode'],
     command: (editor) => {
       editor.chain().focus().insertContent({ type: 'blockAudio' }).run()
+    },
+  },
+  {
+    id: 'library',
+    title: 'Library',
+    description: 'Insert a file or resource from your Library',
+    titleKey: 'editor.slash_menu.items.library.title',
+    descriptionKey: 'editor.slash_menu.items.library.description',
+    icon: <Books size={17} />,
+    category: 'media',
+    keywords: ['library', 'file', 'media', 'resource', 'reuse', 'existing', 'folder'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'blockLibrary' }).run()
     },
   },
 
@@ -237,19 +368,24 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'magicBlock',
     title: 'Magic Block',
     description: 'Generate interactive content with AI',
-    icon: <div style={{ background: 'conic-gradient(from 32deg at 53.75% 50%, rgb(35, 40, 93) 4deg, rgba(20, 0, 52, 0.95) 59deg, rgba(164, 45, 238, 0.88) 281deg)' }} className="p-1 rounded-md"><Image src={lrnaiIcon} alt="Magic Block" width={14} height={14} className="outline outline-1 outline-neutral-200/20 rounded" /></div>,
+    titleKey: 'editor.slash_menu.items.magic_block.title',
+    descriptionKey: 'editor.slash_menu.items.magic_block.description',
+    icon: <AIMark size={18} alt="" />,
     category: 'interactive',
     keywords: ['magic', 'ai', 'interactive', 'simulation', 'chart', 'generate', 'create'],
     command: (editor) => {
       editor.chain().focus().insertContent({ type: 'blockMagic' }).run()
     },
     requiredPlan: 'standard',
+    aiFeature: 'magic_blocks',
   },
   {
     id: 'quiz',
     title: 'Quiz',
     description: 'Add an interactive quiz',
-    icon: <BadgeHelp size={18} />,
+    titleKey: 'editor.slash_menu.items.quiz.title',
+    descriptionKey: 'editor.slash_menu.items.quiz.description',
+    icon: <SealQuestion size={17} />,
     category: 'interactive',
     keywords: ['quiz', 'question', 'test', 'interactive'],
     command: (editor) => {
@@ -257,10 +393,25 @@ export const slashCommands: SlashCommandItem[] = [
     },
   },
   {
+    id: 'h5p',
+    title: 'H5P',
+    description: 'Embed interactive H5P content by URL',
+    titleKey: 'editor.slash_menu.items.h5p.title',
+    descriptionKey: 'editor.slash_menu.items.h5p.description',
+    icon: <PuzzlePiece size={17} />,
+    category: 'interactive',
+    keywords: ['h5p', 'interactive', 'embed', 'lumi', 'moodle', 'hvp', 'activity'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'blockH5P' }).run()
+    },
+  },
+  {
     id: 'mathEquation',
     title: 'Math Equation',
     description: 'Add a LaTeX math equation',
-    icon: <Sigma size={18} />,
+    titleKey: 'editor.slash_menu.items.math_equation.title',
+    descriptionKey: 'editor.slash_menu.items.math_equation.description',
+    icon: <Sigma size={17} />,
     category: 'interactive',
     keywords: ['math', 'equation', 'latex', 'formula'],
     command: (editor) => {
@@ -271,7 +422,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'webPreview',
     title: 'Web Preview',
     description: 'Preview a web page',
-    icon: <Globe size={18} />,
+    titleKey: 'editor.slash_menu.items.web_preview.title',
+    descriptionKey: 'editor.slash_menu.items.web_preview.description',
+    icon: <Globe size={17} />,
     category: 'interactive',
     keywords: ['web', 'preview', 'link', 'website', 'url'],
     command: (editor) => {
@@ -279,30 +432,12 @@ export const slashCommands: SlashCommandItem[] = [
     },
   },
   {
-    id: 'flipcard',
-    title: 'Flipcard',
-    description: 'Add a flashcard for learning',
-    icon: <RotateCw size={18} />,
-    category: 'interactive',
-    keywords: ['flipcard', 'flashcard', 'card', 'memory', 'learning'],
-    command: (editor) => {
-      editor.chain().focus().insertContent({
-        type: 'flipcard',
-        attrs: {
-          question: 'Click to reveal the answer',
-          answer: 'This is the answer',
-          color: 'blue',
-          alignment: 'center',
-          size: 'medium',
-        },
-      }).run()
-    },
-  },
-  {
     id: 'codePlayground',
     title: 'Code Playground',
     description: 'Add a coding challenge with test cases',
-    icon: <CodeSquare size={18} />,
+    titleKey: 'editor.slash_menu.items.code_playground.title',
+    descriptionKey: 'editor.slash_menu.items.code_playground.description',
+    icon: <CodeBlock size={17} />,
     category: 'interactive',
     keywords: ['code', 'playground', 'coding', 'challenge', 'judge', 'execute', 'run', 'programming'],
     command: (editor) => {
@@ -326,76 +461,127 @@ export const slashCommands: SlashCommandItem[] = [
       }).run()
     },
   },
+
+  // Experiences category: the family registry (Scenarios, Flashcards and the
+  // interactive exercises), with the single flipcard kept under its old id.
+  ...experienceSlashCommands.slice(0, 2),
   {
-    id: 'scenarios',
-    title: 'Scenarios',
-    description: 'Add interactive branching scenarios',
-    icon: <GitBranch size={18} />,
-    category: 'interactive',
-    keywords: ['scenarios', 'branching', 'interactive', 'choice', 'story'],
+    id: 'flipcard',
+    title: 'Flipcard',
+    description: 'Add a flashcard for learning',
+    titleKey: 'editor.slash_menu.items.flipcard.title',
+    descriptionKey: 'editor.slash_menu.items.flipcard.description',
+    icon: <ArrowsClockwise size={17} />,
+    category: 'experiences',
+    keywords: ['flipcard', 'flashcard', 'card', 'memory', 'learning'],
     command: (editor) => {
       editor.chain().focus().insertContent({
-        type: 'scenarios',
+        type: 'flipcard',
         attrs: {
-          title: 'Interactive Scenario',
-          scenarios: [
-            {
-              id: '1',
-              text: 'Welcome to this interactive scenario. What would you like to do?',
-              imageUrl: '',
-              options: [
-                { id: 'opt1', text: 'Continue exploring', nextScenarioId: '2' },
-                { id: 'opt2', text: 'Learn more about the topic', nextScenarioId: '3' },
-              ],
-            },
-            {
-              id: '2',
-              text: "Great choice! You are now exploring further. What's your next step?",
-              imageUrl: '',
-              options: [
-                { id: 'opt3', text: 'Go back to start', nextScenarioId: '1' },
-                { id: 'opt4', text: 'Finish scenario', nextScenarioId: null },
-              ],
-            },
-            {
-              id: '3',
-              text: "Here's more information about the topic. This helps you understand better.",
-              imageUrl: '',
-              options: [
-                { id: 'opt5', text: 'Go back to start', nextScenarioId: '1' },
-                { id: 'opt6', text: 'Finish scenario', nextScenarioId: null },
-              ],
-            },
-          ],
-          currentScenarioId: '1',
+          question: 'Click to reveal the answer',
+          answer: 'This is the answer',
+          color: 'blue',
+          alignment: 'center',
+          size: 'medium',
         },
       }).run()
     },
   },
+  ...experienceSlashCommands.slice(2),
 
   // Callouts category
   {
     id: 'callout',
     title: 'Callout',
     description: 'Info, warning, tip, success or error block',
-    icon: <AlertCircle size={18} />,
+    titleKey: 'editor.slash_menu.items.callout.title',
+    descriptionKey: 'editor.slash_menu.items.callout.description',
+    icon: <Info size={17} />,
     category: 'callouts',
     keywords: ['callout', 'info', 'warning', 'tip', 'success', 'error', 'note', 'alert'],
     command: (editor) => {
       editor.chain().focus().insertContent({
         type: 'callout',
         attrs: { type: 'info' },
-        content: [],
+        content: [{ type: 'paragraph' }],
       }).run()
+    },
+  },
+
+  {
+    id: 'callout_warning',
+    title: 'Warning callout',
+    description: 'Something to watch out for',
+    titleKey: 'editor.blocks_v2.slash.callout_warning.title',
+    descriptionKey: 'editor.blocks_v2.slash.callout_warning.description',
+    icon: <Warning size={17} weight="fill" />,
+    category: 'callouts',
+    keywords: ['callout', 'warning', 'alert', 'note', 'box'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'callout', attrs: { type: 'warning' }, content: [{ type: 'paragraph' }] }).run()
+    },
+  },
+  {
+    id: 'callout_tip',
+    title: 'Tip callout',
+    description: 'A helpful hint',
+    titleKey: 'editor.blocks_v2.slash.callout_tip.title',
+    descriptionKey: 'editor.blocks_v2.slash.callout_tip.description',
+    icon: <Lightbulb size={17} weight="fill" />,
+    category: 'callouts',
+    keywords: ['callout', 'tip', 'alert', 'note', 'box'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'callout', attrs: { type: 'tip' }, content: [{ type: 'paragraph' }] }).run()
+    },
+  },
+  {
+    id: 'callout_success',
+    title: 'Success callout',
+    description: 'Good news or a key takeaway',
+    titleKey: 'editor.blocks_v2.slash.callout_success.title',
+    descriptionKey: 'editor.blocks_v2.slash.callout_success.description',
+    icon: <CheckCircle size={17} weight="fill" />,
+    category: 'callouts',
+    keywords: ['callout', 'success', 'alert', 'note', 'box'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'callout', attrs: { type: 'success' }, content: [{ type: 'paragraph' }] }).run()
+    },
+  },
+  {
+    id: 'callout_error',
+    title: 'Error callout',
+    description: 'A common mistake to avoid',
+    titleKey: 'editor.blocks_v2.slash.callout_error.title',
+    descriptionKey: 'editor.blocks_v2.slash.callout_error.description',
+    icon: <XCircle size={17} weight="fill" />,
+    category: 'callouts',
+    keywords: ['callout', 'error', 'alert', 'note', 'box'],
+    command: (editor) => {
+      editor.chain().focus().insertContent({ type: 'callout', attrs: { type: 'error' }, content: [{ type: 'paragraph' }] }).run()
     },
   },
 
   // UI Elements category
   {
+    id: 'divider',
+    title: 'Divider',
+    description: 'Horizontal line to separate sections',
+    titleKey: 'editor.slash_menu.items.divider.title',
+    descriptionKey: 'editor.slash_menu.items.divider.description',
+    icon: <Minus size={17} />,
+    category: 'ui',
+    keywords: ['divider', 'separator', 'rule', 'line', 'hr', 'horizontal', 'break', 'split'],
+    command: (editor) => {
+      editor.chain().focus().setHorizontalRule().run()
+    },
+  },
+  {
     id: 'badge',
     title: 'Badge',
     description: 'Add a badge element',
-    icon: <Tags size={18} />,
+    titleKey: 'editor.slash_menu.items.badge.title',
+    descriptionKey: 'editor.slash_menu.items.badge.description',
+    icon: <Tag size={17} />,
     category: 'ui',
     keywords: ['badge', 'tag', 'label', 'chip'],
     command: (editor) => {
@@ -409,7 +595,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'button',
     title: 'Button',
     description: 'Add a clickable button',
-    icon: <MousePointerClick size={18} />,
+    titleKey: 'editor.slash_menu.items.button.title',
+    descriptionKey: 'editor.slash_menu.items.button.description',
+    icon: <CursorClick size={17} />,
     category: 'ui',
     keywords: ['button', 'click', 'action', 'cta'],
     command: (editor) => {
@@ -423,7 +611,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'user',
     title: 'User',
     description: 'Reference a user',
-    icon: <User size={18} />,
+    titleKey: 'editor.slash_menu.items.user.title',
+    descriptionKey: 'editor.slash_menu.items.user.description',
+    icon: <User size={17} />,
     category: 'ui',
     keywords: ['user', 'mention', 'person', 'profile'],
     command: (editor) => {
@@ -434,7 +624,9 @@ export const slashCommands: SlashCommandItem[] = [
     id: 'embed',
     title: 'Embed',
     description: 'Embed external content',
-    icon: <Cuboid size={18} />,
+    titleKey: 'editor.slash_menu.items.embed.title',
+    descriptionKey: 'editor.slash_menu.items.embed.description',
+    icon: <Cube size={17} />,
     category: 'ui',
     keywords: ['embed', 'external', 'iframe', 'widget'],
     command: (editor) => {
@@ -442,12 +634,109 @@ export const slashCommands: SlashCommandItem[] = [
     },
   },
 
+  // Dynamic content category
+  {
+    id: 'variable',
+    title: 'Variable',
+    description: "Learner's name, course name, progress…",
+    titleKey: 'editor.slash_menu.items.variable.title',
+    descriptionKey: 'editor.slash_menu.items.variable.description',
+    icon: <BracketsCurly size={17} />,
+    category: 'dynamic',
+    keywords: ['variable', 'placeholder', 'name', 'personalize', 'dynamic', 'template', '{{'],
+    command: (editor) => {
+      editor.chain().focus().insertDynamicVariable().run()
+    },
+  },
+  {
+    id: 'conditional',
+    title: 'Conditional content',
+    description: 'Show blocks only to some learners',
+    titleKey: 'editor.slash_menu.items.conditional.title',
+    descriptionKey: 'editor.slash_menu.items.conditional.description',
+    icon: <ArrowsSplit size={17} />,
+    category: 'dynamic',
+    keywords: ['conditional', 'condition', 'rule', 'audience', 'group', 'show', 'hide', 'personalize', 'drip'],
+    command: (editor) => {
+      editor.chain().focus().insertConditionalBlock().run()
+    },
+  },
+  {
+    id: 'show-to-group',
+    title: 'Show to a group',
+    description: 'Content only members of a user group see',
+    titleKey: 'editor.slash_menu.items.show_to_group.title',
+    descriptionKey: 'editor.slash_menu.items.show_to_group.description',
+    icon: <UsersThree size={17} />,
+    category: 'dynamic',
+    keywords: ['group', 'team', 'audience', 'members', 'only', 'restrict', 'personalize'],
+    command: (editor) => {
+      const preset = presetById('group')!
+      editor.chain().focus().insertConditionalBlock({ rules: preset.rules(), openRules: true }).run()
+    },
+  },
+  {
+    id: 'drip',
+    title: 'Unlock later',
+    description: 'Show content after days in the course',
+    titleKey: 'editor.slash_menu.items.drip.title',
+    descriptionKey: 'editor.slash_menu.items.drip.description',
+    icon: <CalendarDots size={17} />,
+    category: 'dynamic',
+    keywords: ['drip', 'unlock', 'later', 'schedule', 'days', 'week', 'release'],
+    command: (editor) => {
+      const preset = presetById('drip')!
+      editor
+        .chain()
+        .focus()
+        .insertConditionalBlock({ rules: preset.rules(), hiddenMessage: preset.hiddenMessage, label: 'After a week', openRules: true })
+        .run()
+    },
+  },
+  {
+    id: 'ab-test',
+    title: 'A/B test',
+    description: 'Two versions, each shown to half of learners',
+    titleKey: 'editor.slash_menu.items.ab_test.title',
+    descriptionKey: 'editor.slash_menu.items.ab_test.description',
+    icon: <SplitHorizontal size={17} />,
+    category: 'dynamic',
+    keywords: ['ab', 'a/b', 'test', 'experiment', 'variant', 'split', 'version'],
+    command: (editor) => {
+      editor.chain().focus().insertABTest().run()
+    },
+  },
+  {
+    id: 'insert-template',
+    title: 'Insert template',
+    description: 'Reuse saved blocks or pages',
+    titleKey: 'editor.slash_menu.items.insert_template.title',
+    descriptionKey: 'editor.slash_menu.items.insert_template.description',
+    icon: <Layout size={17} />,
+    category: 'dynamic',
+    keywords: ['template', 'reuse', 'snippet', 'saved', 'library'],
+    command: () => emitEditorEvent(EDITOR_EVENTS.openTemplates),
+  },
+  {
+    id: 'save-template',
+    title: 'Save as template',
+    description: 'Save the selection or page for reuse',
+    titleKey: 'editor.slash_menu.items.save_template.title',
+    descriptionKey: 'editor.slash_menu.items.save_template.description',
+    icon: <FloppyDisk size={17} />,
+    category: 'dynamic',
+    keywords: ['template', 'save', 'reuse', 'snippet'],
+    command: () => emitEditorEvent(EDITOR_EVENTS.saveTemplate),
+  },
+
   // Tables category
   {
     id: 'table',
     title: 'Table',
     description: 'Insert a 3x3 table',
-    icon: <Table size={18} />,
+    titleKey: 'editor.slash_menu.items.table.title',
+    descriptionKey: 'editor.slash_menu.items.table.description',
+    icon: <Table size={17} />,
     category: 'tables',
     keywords: ['table', 'grid', 'rows', 'columns', 'data'],
     command: (editor) => {
@@ -456,27 +745,52 @@ export const slashCommands: SlashCommandItem[] = [
   },
 ]
 
-export function filterCommands(query: string): SlashCommandItem[] {
-  if (!query) return slashCommands
+// Editor Plus blocks (tables templates, layout, media/data, upgrades).
+export const slashCommands: SlashCommandItem[] = [...baseSlashCommands, ...plusSlashItems]
 
-  return slashCommands.filter(
-    (item) =>
-      searchMatchesAny([item.title, item.description], query) ||
-      item.keywords.some((keyword) => normalizeForSearch(keyword).includes(normalizeForSearch(query)))
-  )
+export function filterCommands(query: string): SlashCommandItem[] {
+  const matches = query
+    ? slashCommands.filter(
+        (item) =>
+          searchMatchesAny([item.title, item.description, i18n.t(item.titleKey), i18n.t(item.descriptionKey)], query) ||
+          item.keywords.some((keyword) => normalizeForSearch(keyword).includes(normalizeForSearch(query)))
+      )
+    : slashCommands
+  // The menu draws items grouped by category but picks them by position in
+  // this list (keyboard and click), so return them in that same order.
+  // Within a category, titles that start with the query come first, so
+  // "/warning" lands on "Warning callout" rather than the generic callout.
+  const q = normalizeForSearch(query || '')
+  const score = (item: SlashCommandItem) => {
+    if (!q) return 0
+    const titles = [item.title, i18n.t(item.titleKey, item.title)].map((v) => normalizeForSearch(String(v)))
+    if (titles.some((v) => v.startsWith(q))) return 2
+    if (titles.some((v) => v.includes(q))) return 1
+    return 0
+  }
+  const groups = categoryOrder.map((category, order) => {
+    const items = matches
+      .filter((item) => item.category === category)
+      .map((item, index) => ({ item, index, s: score(item) }))
+      .sort((a, b) => b.s - a.s || a.index - b.index)
+    return { order, best: items[0]?.s ?? -1, items: items.map((x) => x.item) }
+  })
+  // A category whose title matches beats one that only matched a keyword or
+  // description, so "/user" opens on the User card, not on "Show to a group"
+  // (whose description mentions user groups). Ties keep the usual order.
+  return groups
+    .sort((a, b) => b.best - a.best || a.order - b.order)
+    .flatMap((g) => g.items)
 }
 
 export function groupCommandsByCategory(
   commands: SlashCommandItem[]
 ): Map<SlashCommandCategory, SlashCommandItem[]> {
+  // Categories in the order the filtered list has them (filterCommands puts
+  // the best match first), so the drawn order matches the keyboard order.
   const grouped = new Map<SlashCommandCategory, SlashCommandItem[]>()
-
-  for (const category of categoryOrder) {
-    const items = commands.filter((cmd) => cmd.category === category)
-    if (items.length > 0) {
-      grouped.set(category, items)
-    }
+  for (const cmd of commands) {
+    if (!grouped.has(cmd.category)) grouped.set(cmd.category, commands.filter((c) => c.category === cmd.category))
   }
-
   return grouped
 }

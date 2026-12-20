@@ -9,6 +9,8 @@ const COMPONENT_LOADERS: Record<string, () => Promise<unknown>> = {
   blockMathEquation: () =>
     import('./Extensions/MathEquation/MathEquationBlockComponent'),
   blockPDF: () => import('./Extensions/PDF/PDFBlockComponent'),
+  blockH5P: () => import('./Extensions/H5P/H5PBlockComponent'),
+  blockLibrary: () => import('./Extensions/Library/LibraryBlockComponent'),
   blockQuiz: () => import('./Extensions/Quiz/QuizBlockComponent'),
   blockEmbed: () => import('./Extensions/EmbedObjects/EmbedObjectsComponent'),
   blockUser: () => import('./Extensions/Users/UserBlockComponent'),
@@ -19,6 +21,23 @@ const COMPONENT_LOADERS: Record<string, () => Promise<unknown>> = {
   blockCode: () => import('./Extensions/CodePlayground/CodePlaygroundComponent'),
   scenarios: () => import('./Extensions/Scenarios/ScenariosExtension'),
   flipcard: () => import('./Extensions/Flipcard/FlipcardExtension'),
+  flipcardGrid: () => import('./Extensions/Flipcard/FlipcardGridExtension'),
+  expSort: () => import('./Extensions/Experiences/Sort/SortView'),
+  expSequence: () => import('./Extensions/Experiences/Sequence/SequenceView'),
+  expMatch: () => import('./Extensions/Experiences/Match/MatchView'),
+  expHotspot: () => import('./Extensions/Experiences/Hotspot/HotspotView'),
+  expGaps: () => import('./Extensions/Experiences/Gaps/GapsView'),
+  expMythFact: () => import('./Extensions/Experiences/MythFact/MythFactView'),
+  expSpeedRound: () => import('./Extensions/Experiences/SpeedRound/SpeedRoundView'),
+  expEstimate: () => import('./Extensions/Experiences/Estimate/EstimateView'),
+  expSpotMistake: () => import('./Extensions/Experiences/SpotMistake/SpotMistakeView'),
+  expCodeLock: () => import('./Extensions/Experiences/CodeLock/CodeLockView'),
+  expVenn: () => import('./Extensions/Experiences/Venn/VennView'),
+  expLabel: () => import('./Extensions/Experiences/Label/LabelView'),
+  expWordGuess: () => import('./Extensions/Experiences/WordGuess/WordGuessView'),
+  expConfidence: () => import('./Extensions/Experiences/Confidence/ConfidenceView'),
+  expMatrix: () => import('./Extensions/Experiences/Matrix/MatrixView'),
+  expReflect: () => import('./Extensions/Experiences/Reflect/ReflectView'),
 }
 
 function collectNodeTypes(node: any, types: Set<string>): void {
@@ -40,7 +59,7 @@ export function preloadComponentsForContent(doc: any): void {
     const loader = COMPONENT_LOADERS[t]
     if (loader) {
       loader().catch(() => {
-        // Swallow — the node-view's own dynamic() will retry on render.
+        // Swallow; the node-view's own dynamic() will retry on render.
       })
     }
   }

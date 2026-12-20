@@ -1,6 +1,6 @@
 from typing import List, Optional
 import json
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, Form, Request, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, Form, Request, Query
 from pydantic import BaseModel
 from src.db.courses.activities import ActivityCreate, ActivityRead, ActivityUpdate
 from src.db.courses.activity_versions import ActivityVersionRead, ActivityStateRead
@@ -14,7 +14,18 @@ from src.services.courses.activities.activities import (
     update_activity,
     delete_activity,
     get_editor_bootstrap,
+    get_dynamic_preview,
+    get_dynamic_reach,
+    get_dynamic_options,
+    list_dynamic_learners,
     EditorBootstrapResponse,
+)
+from src.services.courses.activities.dynamic_context import (
+    DynamicLearner,
+    DynamicOptions,
+    DynamicPreviewRequest,
+    DynamicPreviewResponse,
+    DynamicReachResponse,
 )
 from src.services.courses.activities.versioning import (
     get_activity_versions,
@@ -29,12 +40,20 @@ from src.services.courses.activities.pdf import (
 )
 from src.services.courses.activities.video import (
     CaptionsConfigIn,
+    ChaptersIn,
     ExternalVideo,
+    ExternalVideoType,
     configure_captions,
+    request_chapters_generation,
+    save_chapters,
     create_external_video_activity,
     create_video_activity,
     update_video_activity,
     update_external_video_activity,
+)
+from src.services.courses.activities.video_thumbnails import (
+    remove_video_thumbnail,
+    set_video_thumbnail,
 )
 from src.services.courses.lock_usergroups import (
     add_usergroup_to_activity,
@@ -48,6 +67,8 @@ router = APIRouter()
 class ExternalVideoUpdateBody(BaseModel):
     name: Optional[str] = None
     uri: Optional[str] = None
+    # Set when the new link is from another service than the old one.
+    type: Optional[ExternalVideoType] = None
     startTime: Optional[int] = None
     endTime: Optional[int] = None
     autoplay: Optional[bool] = None
@@ -255,6 +276,91 @@ async def api_get_editor_bootstrap(
     )
 
 
+@router.post(
+    "/{activity_uuid}/dynamic-preview",
+    response_model=DynamicPreviewResponse,
+    summary="Preview dynamic content as a persona",
+    description=(
+        "Render the activity (or an unsaved document) with conditional blocks and "
+        "variables resolved for a simulated reader. Requires edit rights on the course."
+    ),
+    responses={
+        200: {"description": "Rendered document.", "model": DynamicPreviewResponse},
+        403: {"description": "User cannot edit this course"},
+        404: {"description": "Activity not found"},
+        413: {"description": "Content too large"},
+    },
+)
+async def api_get_dynamic_preview(
+    request: Request,
+    activity_uuid: str,
+    preview: DynamicPreviewRequest,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> DynamicPreviewResponse:
+    return await get_dynamic_preview(
+        request, activity_uuid, preview, current_user=current_user, db_session=db_session
+    )
+
+
+class DynamicReachRequest(BaseModel):
+    content: Optional[dict] = None
+
+
+@router.post(
+    "/{activity_uuid}/dynamic-reach",
+    response_model=DynamicReachResponse,
+    summary="Count learners who see each conditional block",
+    description=(
+        "For the activity (or an unsaved document), how many of the course's enrolled "
+        "learners each conditional block reaches, in document order. Requires edit rights."
+    ),
+)
+async def api_get_dynamic_reach(
+    request: Request,
+    activity_uuid: str,
+    body: DynamicReachRequest,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> DynamicReachResponse:
+    return await get_dynamic_reach(
+        request, activity_uuid, body.content, current_user=current_user, db_session=db_session
+    )
+
+
+@router.get(
+    "/{activity_uuid}/dynamic-options",
+    response_model=DynamicOptions,
+    summary="Options for dynamic content rules",
+    description="The course's assignments, for rules about submissions. Requires edit rights.",
+)
+async def api_get_dynamic_options(
+    request: Request,
+    activity_uuid: str,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> DynamicOptions:
+    return await get_dynamic_options(request, activity_uuid, current_user=current_user, db_session=db_session)
+
+
+@router.get(
+    "/{activity_uuid}/dynamic-learners",
+    response_model=List[DynamicLearner],
+    summary="Search enrolled learners to preview as",
+    description="Up to 20 learners enrolled in the activity's course. Requires edit rights.",
+)
+async def api_list_dynamic_learners(
+    request: Request,
+    activity_uuid: str,
+    q: str = Query(default="", max_length=64),
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> List[DynamicLearner]:
+    return await list_dynamic_learners(
+        request, activity_uuid, q, current_user=current_user, db_session=db_session
+    )
+
+
 @router.get(
     "/{activity_uuid}",
     response_model=ActivityRead,
@@ -270,6 +376,7 @@ async def api_get_editor_bootstrap(
 async def api_get_activity(
     request: Request,
     activity_uuid: str,
+    lang: Optional[str] = Query(None, max_length=200, description="Preferred languages, most preferred first (e.g. fr,en). Serves the published translation."),
     current_user: PublicUser = Depends(get_current_user),
     db_session=Depends(get_db_session),
 ) -> ActivityRead:
@@ -277,7 +384,7 @@ async def api_get_activity(
     Get single activity by activity_id
     """
     return await get_activity(
-        request, activity_uuid, current_user=current_user, db_session=db_session
+        request, activity_uuid, current_user=current_user, db_session=db_session, lang=lang
     )
 
 
@@ -532,6 +639,43 @@ async def api_update_video_activity(
     )
 
 
+@router.put(
+    "/video/{activity_uuid}/thumbnail",
+    response_model=ActivityRead,
+    summary="Set a video activity's thumbnail",
+    description=(
+        "Upload an image (multipart field `thumbnail`) to stand for the video: the "
+        "player's poster, its card in lesson navigation and its image in search and "
+        "link previews. Works for uploaded and external videos and replaces any "
+        "previous thumbnail. The file name is returned in "
+        "`extra_metadata.thumbnail.filename`."
+    ),
+)
+async def api_set_video_thumbnail(
+    request: Request,
+    activity_uuid: str,
+    thumbnail: UploadFile,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> ActivityRead:
+    return await set_video_thumbnail(request, activity_uuid, thumbnail, current_user, db_session)
+
+
+@router.delete(
+    "/video/{activity_uuid}/thumbnail",
+    response_model=ActivityRead,
+    summary="Remove a video activity's thumbnail",
+    description="Drop the video's thumbnail; players go back to their default image.",
+)
+async def api_remove_video_thumbnail(
+    request: Request,
+    activity_uuid: str,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> ActivityRead:
+    return await remove_video_thumbnail(request, activity_uuid, current_user, db_session)
+
+
 @router.post(
     "/video/{activity_uuid}/captions",
     summary="Configure AI closed captions for a hosted video activity",
@@ -550,6 +694,44 @@ async def api_configure_video_captions(
     db_session=Depends(get_db_session),
 ) -> dict:
     return await configure_captions(request, activity_uuid, current_user, db_session, config)
+
+
+@router.post(
+    "/video/{activity_uuid}/chapters",
+    summary="Generate AI chapters for a hosted video activity",
+    description=(
+        "Generate chapters from the video's ready captions with the fast AI model "
+        "tier (one AI credit). Runs in the background; poll the activity's "
+        "`extra_metadata.chapters.status`. Returns the stored chapters metadata."
+    ),
+)
+async def api_generate_video_chapters(
+    request: Request,
+    activity_uuid: str,
+    background_tasks: BackgroundTasks,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> dict:
+    from src.services.utils.chapter_jobs import generate_activity_chapters
+
+    chapters = await request_chapters_generation(request, activity_uuid, current_user, db_session)
+    background_tasks.add_task(generate_activity_chapters, activity_uuid, force=True)
+    return chapters
+
+
+@router.put(
+    "/video/{activity_uuid}/chapters",
+    summary="Save edited chapters for a hosted video activity",
+    description="Replace the video's chapters with an edited list. An empty list clears them.",
+)
+async def api_save_video_chapters(
+    request: Request,
+    activity_uuid: str,
+    payload: ChaptersIn,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+) -> dict:
+    return await save_chapters(request, activity_uuid, current_user, db_session, payload)
 
 
 @router.put(
@@ -582,6 +764,7 @@ async def api_update_external_video_activity(
         body.uri,
         body.name,
         details_str,
+        body.type,
     )
 
 

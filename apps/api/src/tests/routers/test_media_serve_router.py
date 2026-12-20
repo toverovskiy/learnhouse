@@ -40,9 +40,27 @@ async def client(app):
 
 
 @pytest.fixture(autouse=True)
+def _no_rate_limit():
+    """The share-link limiter counts in Redis, which these tests don't run against."""
+    with patch("src.routers.media.media.check_rate_limit", return_value=(True, 1, 3600)):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _bypass_rbac():
     with patch("src.services.media.media.check_resource_access", new_callable=AsyncMock):
         yield
+
+
+@pytest.fixture
+def fs_file_unknown_ext():
+    """A stored file whose extension carries no MIME of its own."""
+    rel = "orgs/org_test/media/randdir/legacyfile.xyz"
+    path = Path("content") / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(PDF_BYTES)
+    yield rel
+    shutil.rmtree(Path("content") / "orgs" / "org_test", ignore_errors=True)
 
 
 @pytest.fixture
@@ -56,11 +74,14 @@ def fs_file():
     shutil.rmtree(Path("content") / "orgs" / "org_test", ignore_errors=True)
 
 
-async def _mk_media(db, org, storage_key="", public=True, media_type=MediaTypeEnum.UPLOAD, name="m"):
+async def _mk_media(
+    db, org, storage_key="", public=True, media_type=MediaTypeEnum.UPLOAD, name="m",
+    file_format="pdf", file_mime="application/pdf",
+):
     m = Media(
         name=name, media_type=media_type, public=public, org_id=org.id,
         media_uuid=f"media_{name}", file_id="testfile.pdf", storage_key=storage_key,
-        file_format="pdf", file_mime="application/pdf",
+        file_format=file_format, file_mime=file_mime,
         creation_date=str(datetime.now()), update_date=str(datetime.now()),
     )
     db.add(m)
@@ -96,6 +117,40 @@ class TestServeFilesystem:
         res = await client.get(f"/api/v1/media/{m.media_uuid}/file")
         assert res.status_code == 200, res.text
         assert res.headers["cache-control"] == "private, no-store"
+
+    async def test_inline_disposition_by_default(self, client, db, org, fs_file):
+        m = await _mk_media(db, org, storage_key=fs_file, name="fsinline")
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-disposition"].startswith("inline;")
+        assert "fsinline.pdf" in res.headers["content-disposition"]
+
+    async def test_download_forces_attachment(self, client, db, org, fs_file):
+        # The `download` attribute on an anchor is ignored cross-origin, so the
+        # attachment disposition has to come from the API.
+        m = await _mk_media(db, org, storage_key=fs_file, name="fsdl")
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file?download=true")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-disposition"].startswith("attachment;")
+        assert "fsdl.pdf" in res.headers["content-disposition"]
+
+    async def test_download_filename_is_rfc5987_encoded(self, client, db, org, fs_file):
+        m = await _mk_media(db, org, storage_key=fs_file, name="rapport financier")
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file?download=true")
+        assert res.status_code == 200, res.text
+        disposition = res.headers["content-disposition"]
+        assert disposition.startswith("attachment; filename*=UTF-8''")
+        assert "rapport%20financier.pdf" in disposition
+
+    async def test_filename_falls_back_to_storage_suffix_and_keeps_one_extension(
+        self, client, db, org, fs_file
+    ):
+        # Legacy rows can have no file_format, so the extension comes from the
+        # storage key; and a name that already carries it must not get it twice.
+        m = await _mk_media(db, org, storage_key=fs_file, name="already.pdf", file_format="")
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file?download=true")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-disposition"] == "attachment; filename*=UTF-8''already.pdf"
 
     async def test_missing_file_on_disk_404(self, client, db, org):
         m = await _mk_media(db, org, storage_key="orgs/org_test/media/none/missing.pdf", name="fsmiss")
@@ -287,3 +342,72 @@ class TestServeS3Errors:
              patch("src.services.media.media_serve.get_s3_bucket_name", return_value="b"):
             res = await client.get(f"/api/v1/media/{m.media_uuid}/file")
         assert res.status_code == 502
+
+
+class TestServedContentTypeIsNotClientControlled:
+    """The Content-Type decides how a browser treats a stored file, so it is
+    derived from server-side state only. Rows written before that (which kept
+    the client's own upload header in `file_mime`) must not influence it.
+    """
+
+    @pytest.mark.parametrize(
+        "poisoned",
+        ["text/html", "text/html; charset=utf-8", "TEXT/HTML", "image/svg+xml",
+         "application/xhtml+xml", "text/javascript"],
+    )
+    async def test_stored_mime_never_overrides_known_extension(
+        self, client, db, org, fs_file, poisoned
+    ):
+        m = await _mk_media(
+            db, org, storage_key=fs_file, name=f"poison{abs(hash(poisoned))}",
+            file_mime=poisoned,
+        )
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-type"].startswith("application/pdf")
+
+    async def test_unknown_extension_with_poisoned_mime_falls_back_to_octet_stream(
+        self, client, db, org, fs_file_unknown_ext
+    ):
+        m = await _mk_media(
+            db, org, storage_key=fs_file_unknown_ext, name="poisonlegacy",
+            file_format="xyz", file_mime="text/html",
+        )
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-type"].startswith("application/octet-stream")
+
+    async def test_unknown_extension_keeps_a_servable_stored_mime(
+        self, client, db, org, fs_file_unknown_ext
+    ):
+        # Legacy rows without a recognised extension still serve correctly as
+        # long as the stored type is one this endpoint is allowed to emit.
+        m = await _mk_media(
+            db, org, storage_key=fs_file_unknown_ext, name="legacyok",
+            file_format="xyz", file_mime="application/pdf",
+        )
+        res = await client.get(f"/api/v1/media/{m.media_uuid}/file")
+        assert res.status_code == 200, res.text
+        assert res.headers["content-type"].startswith("application/pdf")
+
+
+@pytest.mark.asyncio
+async def test_share_link_requires_sign_in_and_is_rate_limited(db, org):
+    from src.db.users import AnonymousUser, PublicUser
+    from src.routers.media.media import router
+
+    acting = {"user": AnonymousUser()}
+    application = FastAPI()
+    application.include_router(router, prefix="/api/v1/media")
+    application.dependency_overrides[get_db_session] = lambda: db
+    application.dependency_overrides[get_current_user] = lambda: acting["user"]
+    m = await _mk_media(db, org, name="limited")
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://t") as c:
+        anon = await c.post(f"/api/v1/media/{m.media_uuid}/share-link")
+        acting["user"] = PublicUser(
+            id=1, username="u", first_name="", last_name="", email="u@t.com", user_uuid="user_u"
+        )
+        with patch("src.routers.media.media.check_rate_limit", return_value=(False, 61, 120)):
+            limited = await c.post(f"/api/v1/media/{m.media_uuid}/share-link")
+    assert anon.status_code == 401
+    assert limited.status_code == 429

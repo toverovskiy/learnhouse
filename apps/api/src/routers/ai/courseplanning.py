@@ -18,11 +18,18 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.events.database import get_db_session
 from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.auth import get_current_user, resolve_acting_user_id
-from src.security.org_auth import is_org_member
+from src.security.org_auth import is_org_member, enforce_org_mfa, require_org_create_permission
+from src.security.rbac import check_resource_access, AccessAction
 from src.security.features_utils.usage import (
-    reserve_ai_credit,
+    check_limits_with_usage,
+    increase_feature_usage,
 )
+from src.services.ai import metering
+from src.services.courses.activities.collab_notify import notify_collab_content_changed
+from src.services.analytics import events as analytics_events
+from src.services.analytics.analytics import track
 from src.services.ai.llm import resolve_model_for_org, model_for_tier
+from src.services.ai.llm.errors import ai_error_message, log_ai_failure
 from src.services.ai.courseplanning import (
     get_course_planning_session,
     create_course_planning_session,
@@ -34,6 +41,7 @@ from src.services.ai.courseplanning import (
     ENABLE_ACTIVITY_CONTENT_GENERATION,
 )
 from src.services.ai.schemas.courseplanning import (
+    CoursePlanningSessionData,
     StartCoursePlanningSession,
     SendCoursePlanningMessage,
     FinalizeCoursePlanRequest,
@@ -49,31 +57,73 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def event_generator(generator, session_uuid: str):
+async def _metered_sse(generator, session_uuid: str, meter, *, error_text: str, log_label: str, log_arg: str):
+    """Stream ``generator`` as SSE with its model calls metered on ``meter``:
+    settled before ``done`` (which carries ``credits``), refunded when the
+    stream fails or produces nothing."""
+    produced = False
+    failed = False
+    with metering.use_meter(meter):
+        try:
+            async for chunk in generator:
+                produced = produced or bool(chunk)
+                yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
+            done: dict = {"type": "done", "session_uuid": session_uuid}
+            if meter is not None:
+                done["credits"] = await meter.settle(failed=not produced)
+            yield f"data: {json.dumps(done)}\n\n"
+        except Exception as e:
+            failed = True
+            log_ai_failure(logger, e, log_label, log_arg)
+            message = ai_error_message(e, error_text)
+            yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
+        finally:
+            if meter is not None and not meter.settled:
+                try:
+                    await meter.settle(failed=failed or not produced)
+                except Exception:
+                    logger.debug("Course planning credit settlement failed", exc_info=True)
+
+
+async def event_generator(generator, session_uuid: str, meter=None):
     """Convert async generator to SSE format"""
-    try:
-        async for chunk in generator:
-            yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
-        yield f"data: {json.dumps({'type': 'done', 'session_uuid': session_uuid})}\n\n"
-    except Exception:
-        logger.exception("Error in event_generator for session %s", session_uuid)
-        yield f"data: {json.dumps({'type': 'error', 'message': 'An internal error occurred while generating the stream.'})}\n\n"
+    async for frame in _metered_sse(
+        generator, session_uuid, meter,
+        error_text="An internal error occurred while generating the stream.",
+        log_label="Error in event_generator for session %s", log_arg=session_uuid,
+    ):
+        yield frame
 
 
-async def event_generator_with_save(generator, session_uuid: str, activity_uuid: str):
+async def event_generator_with_save(generator, session_uuid: str, activity_uuid: str, meter=None):
     """Convert async generator to SSE format.
     Note: Content saving is handled by the dedicated /save-activity-content endpoint
     called from the frontend after parsing the stream."""
-    try:
-        async for chunk in generator:
-            yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
+    async for frame in _metered_sse(
+        generator, session_uuid, meter,
+        error_text="An internal error occurred while generating activity content.",
+        log_label="Error in event_generator_with_save for activity %s", log_arg=activity_uuid,
+    ):
+        yield frame
 
-        # Content is saved via the dedicated save endpoint called from frontend
-        logger.info(f"[AI Content] Streaming complete for activity {activity_uuid}, content will be saved via explicit API call")
-        yield f"data: {json.dumps({'type': 'done', 'session_uuid': session_uuid})}\n\n"
-    except Exception:
-        logger.exception("Error in event_generator_with_save for activity %s", activity_uuid)
-        yield f"data: {json.dumps({'type': 'error', 'message': 'An internal error occurred while generating activity content.'})}\n\n"
+
+async def _start_planning_charge(org_id: int, ai_model: str, db_session: AsyncSession, current_user):
+    """Reserve a planning request (pro-tier models count as 3 units)."""
+    units = 3 if ai_model == model_for_tier("pro") else 1
+    return await metering.start(
+        "course_planning", org_id=org_id, db=db_session,
+        user_id=resolve_acting_user_id(current_user), units=units,
+    )
+
+
+def _load_owned_session(session_uuid: str, current_user) -> CoursePlanningSessionData:
+    """The caller's planning session, or 404 (unknown, or started by someone else)."""
+    session = get_course_planning_session(session_uuid)
+    if not session or (
+        session.user_id is not None and session.user_id != resolve_acting_user_id(current_user)
+    ):
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
 
 
 async def get_org_ai_model(org_id: int, db_session: AsyncSession) -> str:
@@ -82,8 +132,35 @@ async def get_org_ai_model(org_id: int, db_session: AsyncSession) -> str:
 
 
 async def verify_user_org_membership(user_id: int, org_id: int, db_session: AsyncSession) -> bool:
-    """Verify that the user is a member of the organization (superadmins bypass)."""
-    return await is_org_member(user_id, org_id, db_session)
+    """Verify that the user is a member of the organization (backoffice staff bypass)."""
+    member = await is_org_member(user_id, org_id, db_session)
+    if member:
+        await enforce_org_mfa(user_id, org_id, db_session)
+    return member
+
+
+async def require_activity_write_access(
+    request: Request,
+    activity: Activity,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    db_session: AsyncSession,
+) -> Course:
+    """Require write rights on the course that owns ``activity``.
+
+    Org membership only says "you belong to this tenant"; every other path that
+    writes activity content also demands authorship or admin/maintainer on the
+    owning course. These endpoints must not be a way around that.
+    """
+    statement = select(Course).where(Course.id == activity.course_id)
+    course = (await db_session.execute(statement)).scalars().first()
+
+    if not course:
+        raise HTTPException(status_code=404, detail="Course not found")
+
+    await check_resource_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.UPDATE
+    )
+    return course
 
 
 @router.post(
@@ -120,30 +197,43 @@ async def start_course_planning_session(
     # Verify user is a member of the organization
     if not await verify_user_org_membership(resolve_acting_user_id(current_user), org.id, db_session):
         raise HTTPException(status_code=403, detail="User is not a member of this organization")
+    # Planning spends credits towards a course the caller will create: the
+    # same create right finalize requires, so a learner can't drain the quota.
+    await require_org_create_permission(current_user, org.id, db_session, "courses")
 
-    # Get AI model — pro models cost more credits
+    # Get AI model; pro models cost more credits
     ai_model = await get_org_ai_model(org.id, db_session)
-    credit_cost = 3 if ai_model == model_for_tier("pro") else 1
     # F-9: per-user + per-org rate limit before any compute / credit spend.
     from src.services.security.rate_limiting import enforce_ai_rate_limit
     enforce_ai_rate_limit(resolve_acting_user_id(current_user), org.id)
-    # Atomic check+deduct via Redis Lua so concurrent streams can't race past
+    # Atomic check+reserve via Redis Lua so concurrent streams can't race past
     # the plan limit. Raises 403 if quota would be exceeded.
-    await reserve_ai_credit(org.id, db_session, amount=credit_cost)
+    meter = await _start_planning_charge(org.id, ai_model, db_session, current_user)
+    try:
+        # Create new session with language
+        session = create_course_planning_session(
+            org_id=org.id, language=session_request.language,
+            user_id=resolve_acting_user_id(current_user),
+        )
 
-    # Create new session with language
-    session = create_course_planning_session(org_id=org.id, language=session_request.language)
+        # Generate with streaming (include attachments if provided)
+        stream = generate_course_plan_stream(
+            prompt=session_request.prompt,
+            session=session,
+            model_name=ai_model,
+            attachments=session_request.attachments
+        )
+    except BaseException:
+        await meter.settle(failed=True)
+        raise
 
-    # Generate with streaming (include attachments if provided)
-    stream = generate_course_plan_stream(
-        prompt=session_request.prompt,
-        session=session,
-        model_name=ai_model,
-        attachments=session_request.attachments
-    )
-
+    body = event_generator(stream, session.session_uuid, meter=meter)
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        event_generator(stream, session.session_uuid),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -179,10 +269,7 @@ async def iterate_course_planning_session(
     Returns Server-Sent Events (SSE) stream.
     """
     # Get existing session
-    session = get_course_planning_session(message_request.session_uuid)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    session = _load_owned_session(message_request.session_uuid, current_user)
 
     # Check iteration limit
     if session.planning_iteration_count >= session.max_planning_iterations:
@@ -201,31 +288,41 @@ async def iterate_course_planning_session(
     # Verify user is a member of the organization
     if not await verify_user_org_membership(resolve_acting_user_id(current_user), org.id, db_session):
         raise HTTPException(status_code=403, detail="User is not a member of this organization")
+    # Planning spends credits towards a course the caller will create: the
+    # same create right finalize requires, so a learner can't drain the quota.
+    await require_org_create_permission(current_user, org.id, db_session, "courses")
 
-    # Get AI model — pro models cost more credits
+    # Get AI model; pro models cost more credits
     ai_model = await get_org_ai_model(org.id, db_session)
-    credit_cost = 3 if ai_model == model_for_tier("pro") else 1
     # F-9: per-user + per-org rate limit before any compute / credit spend.
     from src.services.security.rate_limiting import enforce_ai_rate_limit
     enforce_ai_rate_limit(resolve_acting_user_id(current_user), org.id)
-    # Atomic check+deduct via Redis Lua so concurrent streams can't race past
+    # Atomic check+reserve via Redis Lua so concurrent streams can't race past
     # the plan limit. Raises 403 if quota would be exceeded.
-    await reserve_ai_credit(org.id, db_session, amount=credit_cost)
+    meter = await _start_planning_charge(org.id, ai_model, db_session, current_user)
+    try:
+        # Use provided plan or session's current plan
+        current_plan = message_request.current_plan or session.current_plan
 
-    # Use provided plan or session's current plan
-    current_plan = message_request.current_plan or session.current_plan
+        # Generate with streaming (include attachments if provided)
+        stream = generate_course_plan_stream(
+            prompt=message_request.message,
+            session=session,
+            model_name=ai_model,
+            current_plan=current_plan,
+            attachments=message_request.attachments
+        )
+    except BaseException:
+        await meter.settle(failed=True)
+        raise
 
-    # Generate with streaming (include attachments if provided)
-    stream = generate_course_plan_stream(
-        prompt=message_request.message,
-        session=session,
-        model_name=ai_model,
-        current_plan=current_plan,
-        attachments=message_request.attachments
-    )
-
+    body = event_generator(stream, session.session_uuid, meter=meter)
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        event_generator(stream, session.session_uuid),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -244,7 +341,7 @@ async def iterate_course_planning_session(
         200: {"description": "Course, chapters, and activities created from the plan.", "model": FinalizeCoursePlanResponse},
         400: {"description": "Course already created from this session"},
         401: {"description": "Authentication required"},
-        403: {"description": "User is not a member of this organization"},
+        403: {"description": "User is not a member of this organization, cannot create courses, or the course limit is reached"},
         404: {"description": "Session or organization not found"},
     },
 )
@@ -259,10 +356,7 @@ async def finalize_course_plan(
     Creates course, chapters, and activities.
     """
     # Get existing session
-    session = get_course_planning_session(finalize_request.session_uuid)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    session = _load_owned_session(finalize_request.session_uuid, current_user)
 
     # Check if already finalized
     if session.course_id is not None:
@@ -279,6 +373,16 @@ async def finalize_course_plan(
     if not await verify_user_org_membership(resolve_acting_user_id(current_user), org.id, db_session):
         raise HTTPException(status_code=403, detail="User is not a member of this organization")
 
+    # Membership is not permission to create. Finalizing writes a real Course
+    # and makes the caller its CREATOR (which by itself grants update/delete
+    # rights), so require the same courses.action_create right every other
+    # course-creation path enforces.
+    #
+    await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
+    await require_org_create_permission(current_user, org.id, db_session, "courses")
+    # Same plan limit as create_course.
+    await check_limits_with_usage("courses", org.id, db_session)
+
     plan = finalize_request.plan
 
     # Create the course
@@ -288,7 +392,7 @@ async def finalize_course_plan(
         description=plan.description,
         about=plan.description,
         learnings=plan.learnings,
-        tags=plan.tags,
+        tags="|".join(plan.tags),
         public=False,  # Start as unpublished
         published=False,
         open_to_contributors=False,
@@ -300,6 +404,13 @@ async def finalize_course_plan(
     db_session.add(course)
     await db_session.commit()
     await db_session.refresh(course)
+    await increase_feature_usage("courses", org.id, db_session)
+    await track(
+        event_name=analytics_events.COURSE_CREATED,
+        org_id=org.id,
+        user_id=resolve_acting_user_id(current_user),
+        properties={"course_uuid": course.course_uuid, "source": "ai"},
+    )
 
     # Make the current user the creator of the course (resolve API tokens to
     # their creator so authorship records a real user_id, not the token id 0).
@@ -314,43 +425,38 @@ async def finalize_course_plan(
     db_session.add(resource_author)
     await db_session.commit()
 
-    created_chapters = []
-
-    # Create chapters and activities
-    for chapter_index, chapter_plan in enumerate(plan.chapters):
-        # Create chapter
-        chapter = Chapter(
+    # Create chapters and activities. Rows are flushed in three batches (to
+    # get their ids) and committed once: a commit and a refresh per row made
+    # a 5x4 plan about 75 database round trips, and a failure half way left a
+    # half-built course behind.
+    now = str(datetime.now())
+    chapters = [
+        Chapter(
             chapter_uuid=f"chapter_{uuid4()}",
             name=chapter_plan.name,
             description=chapter_plan.description,
             course_id=course.id,
             org_id=org.id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
+            creation_date=now,
+            update_date=now,
         )
+        for chapter_plan in plan.chapters
+    ]
+    db_session.add_all(chapters)
+    await db_session.flush()
 
-        db_session.add(chapter)
-        await db_session.commit()
-        await db_session.refresh(chapter)
-
-        # Create course-chapter link
-        course_chapter = CourseChapter(
+    activities: list[list[Activity]] = []
+    for chapter_index, (chapter, chapter_plan) in enumerate(zip(chapters, plan.chapters)):
+        db_session.add(CourseChapter(
             course_id=course.id,
             chapter_id=chapter.id,
             org_id=org.id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
+            creation_date=now,
+            update_date=now,
             order=chapter_index,
-        )
-
-        db_session.add(course_chapter)
-        await db_session.commit()
-
-        created_activities = []
-
-        # Create activities
-        for activity_index, activity_plan in enumerate(chapter_plan.activities):
-            activity = Activity(
+        ))
+        chapter_activities = [
+            Activity(
                 activity_uuid=f"activity_{uuid4()}",
                 name=activity_plan.name,
                 activity_type=ActivityTypeEnum.TYPE_DYNAMIC,
@@ -360,28 +466,28 @@ async def finalize_course_plan(
                 published=False,
                 course_id=course.id,
                 org_id=org.id,
-                creation_date=str(datetime.now()),
-                update_date=str(datetime.now()),
+                creation_date=now,
+                update_date=now,
             )
+            for activity_plan in chapter_plan.activities
+        ]
+        db_session.add_all(chapter_activities)
+        activities.append(chapter_activities)
+    await db_session.flush()
 
-            db_session.add(activity)
-            await db_session.commit()
-            await db_session.refresh(activity)
-
-            # Create chapter-activity link
-            chapter_activity = ChapterActivity(
+    created_chapters = []
+    for chapter, chapter_plan, chapter_activities in zip(chapters, plan.chapters, activities):
+        created_activities = []
+        for activity_index, (activity, activity_plan) in enumerate(zip(chapter_activities, chapter_plan.activities)):
+            db_session.add(ChapterActivity(
                 chapter_id=chapter.id,
                 activity_id=activity.id,
                 course_id=course.id,
                 org_id=org.id,
-                creation_date=str(datetime.now()),
-                update_date=str(datetime.now()),
+                creation_date=now,
+                update_date=now,
                 order=activity_index,
-            )
-
-            db_session.add(chapter_activity)
-            await db_session.commit()
-
+            ))
             created_activities.append({
                 "activity_uuid": activity.activity_uuid,
                 "activity_id": activity.id,
@@ -389,13 +495,13 @@ async def finalize_course_plan(
                 "description": activity_plan.description,
                 "suggested_blocks": activity_plan.suggested_blocks,
             })
-
         created_chapters.append({
             "chapter_uuid": chapter.chapter_uuid,
             "chapter_id": chapter.id,
             "name": chapter.name,
             "activities": created_activities,
         })
+    await db_session.commit()
 
     # Update session with course_id
     session.course_id = course.id
@@ -419,8 +525,8 @@ async def finalize_course_plan(
         },
         400: {"description": "Maximum activity iterations reached"},
         401: {"description": "Authentication required"},
-        403: {"description": "Activity content generation disabled, user not a member of the organization, or insufficient credits"},
-        404: {"description": "Session, activity, or organization not found"},
+        403: {"description": "Activity content generation disabled, user not a member of the organization, unable to edit the activity's course, or insufficient credits"},
+        404: {"description": "Session, activity, course, or organization not found"},
     },
 )
 async def generate_activity_content(
@@ -441,10 +547,7 @@ async def generate_activity_content(
         )
 
     # Get existing session
-    session = get_course_planning_session(content_request.session_uuid)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    session = _load_owned_session(content_request.session_uuid, current_user)
 
     # Check activity iteration limit
     activity_uuid = content_request.activity_uuid
@@ -463,8 +566,16 @@ async def generate_activity_content(
     if not activity:
         raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Get the organization
-    statement = select(Organization).where(Organization.id == session.org_id)
+    # The activity is looked up globally, so authorization must follow the
+    # activity's org, not the org the caller chose when creating the planning
+    # session. A planning session never legitimately reaches across tenants,
+    # and on an iteration the existing content is fed back into the prompt and
+    # streamed to the caller, so this is a read of the victim's material.
+    if activity.org_id != session.org_id:
+        raise HTTPException(status_code=404, detail="Activity not found")
+
+    # Get the organization that actually owns the activity
+    statement = select(Organization).where(Organization.id == activity.org_id)
     org = (await db_session.execute(statement)).scalars().first()
 
     if not org or org.id is None:
@@ -474,38 +585,48 @@ async def generate_activity_content(
     if not await verify_user_org_membership(resolve_acting_user_id(current_user), org.id, db_session):
         raise HTTPException(status_code=403, detail="User is not a member of this organization")
 
-    # Get AI model — pro models cost more credits
+    # ...and that they may actually write this activity's course.
+    await require_activity_write_access(request, activity, current_user, db_session)
+
+    # Get AI model; pro models cost more credits
     ai_model = await get_org_ai_model(org.id, db_session)
-    credit_cost = 3 if ai_model == model_for_tier("pro") else 1
     # F-9: per-user + per-org rate limit before any compute / credit spend.
     from src.services.security.rate_limiting import enforce_ai_rate_limit
     enforce_ai_rate_limit(resolve_acting_user_id(current_user), org.id)
-    # Atomic check+deduct via Redis Lua so concurrent streams can't race past
+    # Atomic check+reserve via Redis Lua so concurrent streams can't race past
     # the plan limit. Raises 403 if quota would be exceeded.
-    await reserve_ai_credit(org.id, db_session, amount=credit_cost)
+    meter = await _start_planning_charge(org.id, ai_model, db_session, current_user)
+    try:
+        # Get current content if iterating
+        current_content = None
+        if activity.content and iteration_count > 0:
+            current_content = json.dumps(activity.content)
 
-    # Get current content if iterating
-    current_content = None
-    if activity.content and iteration_count > 0:
-        current_content = json.dumps(activity.content)
-
-    # Generate with streaming
-    stream = generate_activity_content_stream(
-        session=session,
-        activity_uuid=activity_uuid,
-        activity_name=content_request.activity_name,
-        activity_description=content_request.activity_description,
-        chapter_name=content_request.chapter_name,
-        course_name=content_request.course_name,
-        course_description=content_request.course_description,
-        model_name=ai_model,
-        prompt=content_request.prompt,
-        current_content=current_content
-    )
+        # Generate with streaming
+        stream = generate_activity_content_stream(
+            session=session,
+            activity_uuid=activity_uuid,
+            activity_name=content_request.activity_name,
+            activity_description=content_request.activity_description,
+            chapter_name=content_request.chapter_name,
+            course_name=content_request.course_name,
+            course_description=content_request.course_description,
+            model_name=ai_model,
+            prompt=content_request.prompt,
+            current_content=current_content
+        )
+    except BaseException:
+        await meter.settle(failed=True)
+        raise
 
     # Use event_generator_with_save to automatically save content to database when streaming completes
+    body = event_generator_with_save(stream, session.session_uuid, activity_uuid, meter=meter)
+    # The stream outlives this request's DB session: release it now so a
+    # long LLM stream does not hold a pool connection. The generator never
+    # touches it (metering settles on its own short session).
+    await db_session.close()
     return StreamingResponse(
-        event_generator_with_save(stream, session.session_uuid, activity_uuid),
+        body,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -535,7 +656,11 @@ def validate_prosemirror_content(content: dict) -> tuple[bool, str]:
         "codeBlock", "blockQuiz", "flipcard", "calloutInfo", "calloutWarning",
         "blockEmbed", "blockImage", "blockVideo", "blockPDF", "blockMathEquation",
         "table", "tableRow", "tableCell", "tableHeader", "horizontalRule",
-        "hardBreak", "text", "scenarios", "blockUser", "blockWebPreview", "button", "badge"
+        "hardBreak", "text", "scenarios", "blockUser", "blockWebPreview", "button", "badge",
+        "blockLibrary", "flipcardGrid",
+        "expSort", "expSequence", "expMatch", "expHotspot", "expGaps", "expMythFact",
+        "expSpeedRound", "expEstimate", "expSpotMistake", "expCodeLock",
+        "expVenn", "expLabel", "expWordGuess", "expConfidence", "expMatrix", "expReflect",
     }
 
     def check_node(node: dict, path: str = "root") -> tuple[bool, str]:
@@ -577,8 +702,8 @@ def validate_prosemirror_content(content: dict) -> tuple[bool, str]:
         200: {"description": "Activity content saved successfully."},
         400: {"description": "Invalid content structure"},
         401: {"description": "Authentication required"},
-        403: {"description": "User is not a member of this organization"},
-        404: {"description": "Activity or organization not found"},
+        403: {"description": "User is not a member of this organization or cannot edit this activity's course"},
+        404: {"description": "Activity, course or organization not found"},
         500: {"description": "Failed to save content due to an internal error"},
     },
 )
@@ -642,14 +767,22 @@ async def save_activity_content(
     if not await verify_user_org_membership(resolve_acting_user_id(current_user), org.id, db_session):
         raise HTTPException(status_code=403, detail="User is not a member of this organization")
 
+    # Both the activity uuid and the content are caller-supplied, so membership
+    # alone let any org member (a learner included) overwrite the body of
+    # every activity in the org. Demand the same rights the regular activity
+    # update path does.
+    await require_activity_write_access(request, activity, current_user, db_session)
+
     # Direct update using SQLAlchemy ORM
     try:
         # Update activity directly - ensure fresh reference
         logger.info("[Save Activity Content] Updating activity.content...")
 
-        # Set content directly on the model
+        # Set content directly on the model. The version moves so a collab
+        # room (and an editor open in the legacy mode) sees the change.
         activity.content = content
         activity.update_date = str(datetime.now())
+        activity.current_version = (activity.current_version or 1) + 1
 
         # Explicitly mark as modified to ensure SQLAlchemy tracks the change
         from sqlalchemy.orm.attributes import flag_modified
@@ -666,6 +799,8 @@ async def save_activity_content(
         statement = select(Activity).where(Activity.activity_uuid == activity_uuid)
         verified_activity = (await db_session.execute(statement)).scalars().first()
 
+        if verified_activity:
+            notify_collab_content_changed(verified_activity, current_user)
         if verified_activity and verified_activity.content:
             content_keys = list(verified_activity.content.keys()) if isinstance(verified_activity.content, dict) else 'N/A'
             content_size = len(json.dumps(verified_activity.content)) if verified_activity.content else 0
@@ -704,13 +839,10 @@ async def get_session_state(
     """
     Get the current state of a course planning session.
     """
-    session = get_course_planning_session(session_uuid)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    session = _load_owned_session(session_uuid, current_user)
 
     # Cross-tenant IDOR guard: without this, any authenticated user can read
-    # ANY planning session by UUID — leaking another org's full course plan and
+    # ANY planning session by UUID, leaking another org's full course plan and
     # the entire AI message history. Require membership of the session's org.
     if not await verify_user_org_membership(
         resolve_acting_user_id(current_user), session.org_id, db_session

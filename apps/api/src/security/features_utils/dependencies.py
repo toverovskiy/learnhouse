@@ -8,7 +8,6 @@ from fastapi import Depends, HTTPException, Path, Request
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.events.database import get_db_session
-from src.db.organization_config import OrganizationConfig
 from src.db.organizations import Organization
 from src.db.courses.courses import Course
 from src.db.user_organizations import UserOrganization
@@ -66,9 +65,9 @@ async def require_org_admin(
 
     acting_user_id = resolve_acting_user_id(current_user)
 
-    # Superadmin bypass
-    from src.security.superadmin import is_user_superadmin
-    if await is_user_superadmin(acting_user_id, db_session):
+    # Backoffice bypass
+    from src.security.backoffice import is_user_backoffice_staff
+    if await is_user_backoffice_staff(acting_user_id, db_session):
         return True
 
     # Check if user is admin in this organization
@@ -107,8 +106,10 @@ async def _check_feature_enabled(
     """
     from src.security.features_utils.resolve import resolve_feature
 
-    statement = select(OrganizationConfig).where(OrganizationConfig.org_id == org_id)
-    org_config = (await db_session.execute(statement)).scalars().first()
+    from src.services.orgs.org_config_lookup import get_session_org_config
+
+    # Shared with the MFA and auth-method gates later in the request.
+    org_config = await get_session_org_config(db_session, org_id)
 
     if org_config is None:
         raise HTTPException(
@@ -232,35 +233,50 @@ async def require_courses_feature(
 
     # Try course_uuid first
     if "course_uuid" in path_params:
+        # Only the org is needed here; the endpoint loads the course itself.
+        # The org's config comes along: the feature check reads it next.
+        from src.db.organization_config import OrganizationConfig
+        from src.services.orgs.org_config_lookup import remember_org_config
+
         course_uuid = path_params["course_uuid"]
-        statement = select(Course).where(Course.course_uuid == course_uuid)
-        course = (await db_session.execute(statement)).scalars().first()
-        if not course:
+        statement = (
+            select(Course.org_id, OrganizationConfig)
+            .outerjoin(OrganizationConfig, OrganizationConfig.org_id == Course.org_id)  # type: ignore[arg-type]
+            .where(Course.course_uuid == course_uuid)
+        )
+        row = (await db_session.execute(statement)).first()
+        if row is None:
             raise HTTPException(status_code=404, detail="Course not found")
-        return await _check_feature_enabled("courses", course.org_id, db_session)
+        course_org_id, org_config = row
+        remember_org_config(db_session, course_org_id, org_config)
+        return await _check_feature_enabled("courses", course_org_id, db_session)
 
     # Try activity_uuid
     if "activity_uuid" in path_params:
         from src.db.courses.activities import Activity
+        # One query for both lookups; the outer join tells a missing course
+        # apart from a missing activity.
         activity_uuid = path_params["activity_uuid"]
-        statement = select(Activity).where(Activity.activity_uuid == activity_uuid)
-        activity = (await db_session.execute(statement)).scalars().first()
-        if not activity:
+        statement = (
+            select(Activity.id, Course.org_id)
+            .outerjoin(Course, Course.id == Activity.course_id)
+            .where(Activity.activity_uuid == activity_uuid)
+        )
+        row = (await db_session.execute(statement)).first()
+        if row is None:
             raise HTTPException(status_code=404, detail="Activity not found")
-        statement = select(Course).where(Course.id == activity.course_id)
-        course = (await db_session.execute(statement)).scalars().first()
-        if not course:
+        if row[1] is None:
             raise HTTPException(status_code=404, detail="Course not found")
-        return await _check_feature_enabled("courses", course.org_id, db_session)
+        return await _check_feature_enabled("courses", row[1], db_session)
 
     # Try org_slug
     if "org_slug" in path_params:
         org_slug = path_params["org_slug"]
-        statement = select(Organization).where(Organization.slug == org_slug)
-        org = (await db_session.execute(statement)).scalars().first()
-        if not org:
+        statement = select(Organization.id).where(Organization.slug == org_slug)
+        slug_org_id = (await db_session.execute(statement)).scalars().first()
+        if slug_org_id is None:
             raise HTTPException(status_code=404, detail="Organization not found")
-        return await _check_feature_enabled("courses", org.id, db_session)
+        return await _check_feature_enabled("courses", slug_org_id, db_session)
 
     # Try org_id
     if "org_id" in path_params:
@@ -272,123 +288,4 @@ async def require_courses_feature(
 
     # No relevant parameter found, allow the request
     # (for endpoints that don't need the feature check)
-    return True
-
-
-async def require_boards_feature(
-    request: Request,
-    db_session: AsyncSession = Depends(get_db_session),
-) -> bool:
-    """
-    Router-level dependency that auto-detects the parameter type and checks
-    if the boards feature is enabled AND the org plan is Personal or higher
-    (Standard is gated by the feature flag instead).
-
-    Checks in order: board_uuid (path), org_id (path), org_id (query)
-    """
-    from src.security.features_utils.plan_check import get_org_plan
-    from src.security.features_utils.plans import plan_meets_requirement
-
-    path_params = request.path_params
-    org_id = None
-
-    if "board_uuid" in path_params:
-        from src.db.boards import Board
-        board_uuid = path_params["board_uuid"]
-        statement = select(Board).where(Board.board_uuid == board_uuid)
-        board = (await db_session.execute(statement)).scalars().first()
-        if not board:
-            raise HTTPException(status_code=404, detail="Board not found")
-        org_id = board.org_id
-
-    if org_id is None and "org_id" in path_params:
-        try:
-            org_id = int(path_params["org_id"])
-        except (ValueError, TypeError):
-            raise HTTPException(status_code=400, detail="Invalid org_id format")
-
-    if org_id is None:
-        org_id_query = request.query_params.get("org_id")
-        if org_id_query is not None:
-            try:
-                org_id = int(org_id_query)
-            except (ValueError, TypeError):
-                pass
-
-    if org_id is None:
-        return True
-
-    # Check feature flag
-    await _check_feature_enabled("boards", org_id, db_session)
-
-    # Check plan (Personal+ or OSS)
-    current_plan = await get_org_plan(org_id, db_session)
-    if not plan_meets_requirement(current_plan, "personal"):
-        raise HTTPException(
-            status_code=403,
-            detail="Boards requires a Personal plan or higher. "
-            f"Your organization is currently on the {current_plan.capitalize()} plan.",
-        )
-
-    return True
-
-
-async def require_playgrounds_feature(
-    request: Request,
-    db_session: AsyncSession = Depends(get_db_session),
-) -> bool:
-    """
-    Router-level dependency that auto-detects the parameter type and checks
-    if the playgrounds feature is enabled AND the org plan is Personal or higher
-    (Standard is gated by the feature flag instead).
-
-    Checks in order: playground_uuid (path), org_id (path), org_id (query)
-    """
-    from src.security.features_utils.plan_check import get_org_plan
-    from src.security.features_utils.plans import plan_meets_requirement
-
-    path_params = request.path_params
-    org_id = None
-
-    if "playground_uuid" in path_params:
-        from src.db.playgrounds import Playground
-        playground_uuid = path_params["playground_uuid"]
-        statement = select(Playground).where(Playground.playground_uuid == playground_uuid)
-        playground = (await db_session.execute(statement)).scalars().first()
-        if playground:
-            org_id = playground.org_id
-
-    if org_id is None and "org_id" in path_params:
-        try:
-            org_id = int(path_params["org_id"])
-        except (ValueError, TypeError):
-            raise HTTPException(status_code=400, detail="Invalid org_id format")
-
-    if org_id is None:
-        org_id_query = request.query_params.get("org_id")
-        if org_id_query is not None:
-            try:
-                org_id = int(org_id_query)
-            except (ValueError, TypeError):
-                pass
-
-    if org_id is None:
-        return True
-
-    # Check feature flag
-    await _check_feature_enabled("playgrounds", org_id, db_session)
-
-    # Check plan (Personal+ or non-SaaS mode)
-    from src.core.deployment_mode import get_deployment_mode
-    if get_deployment_mode() != 'saas':
-        return True
-
-    current_plan = await get_org_plan(org_id, db_session)
-    if not plan_meets_requirement(current_plan, "personal"):
-        raise HTTPException(
-            status_code=403,
-            detail="Playgrounds requires a Personal plan or higher. "
-            f"Your organization is currently on the {current_plan.capitalize()} plan.",
-        )
-
     return True

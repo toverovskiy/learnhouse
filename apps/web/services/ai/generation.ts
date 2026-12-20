@@ -1,10 +1,11 @@
 import { getAPIUrl } from '@services/config/config'
 import { RequestBodyWithAuthHeader } from '@services/utils/ts/requests'
 import { getAIImageMediaDirectory } from '@services/media/media'
+import { creditsUsedFromResponse } from '@services/ai/credits'
 
 // ---------------------------------------------------------------------------
 // AI generation clients (image / quiz / assignment) + durable history.
-// Non-streaming, structured endpoints — the backend guarantees schema-valid
+// Non-streaming, structured endpoints: the backend guarantees schema-valid
 // output so the UI can preview/insert directly. See src/routers/ai/{images,
 // quiz,assignment_gen}.py.
 // ---------------------------------------------------------------------------
@@ -15,7 +16,8 @@ async function postJSON(path: string, data: any, access_token: string) {
     RequestBodyWithAuthHeader('POST', data, null, access_token)
   )
   const json = await res.json().catch(() => ({}))
-  return { success: res.status === 200, status: res.status, data: json }
+  // Credits the request charged ("Used N credits"), from X-AI-Credits-Used.
+  return { success: res.status === 200, status: res.status, data: json, credits: creditsUsedFromResponse(res) }
 }
 
 async function getJSON(path: string, access_token: string) {
@@ -95,7 +97,7 @@ export function aiImageUrl(orgUUID: string, fileId: string) {
  * Fetch a generated AI image's bytes SAME-ORIGIN (via the API, not the public
  * media URL) and return a ready-to-upload File. Upload surfaces use this instead
  * of cross-origin fetching getAIImageMediaDirectory(...), which is CORS-gated and
- * fails on custom domains — leaving the surface stuck "processing".
+ * fails on custom domains, leaving the surface stuck "processing".
  */
 export async function fetchAIImageFile(
   orgId: number,

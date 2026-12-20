@@ -69,6 +69,55 @@ export interface APITokenRights {
   search: {
     action_read: boolean
   }
+  // Admin API: user management and role assignment. Optional because tokens
+  // created before these buckets existed don't carry them.
+  users?: {
+    action_create: boolean
+    action_read: boolean
+    action_update: boolean
+    action_delete: boolean
+  }
+  roles?: {
+    action_create: boolean
+    action_read: boolean
+    action_update: boolean
+    action_delete: boolean
+  }
+  // Plays authoring API (plays, steps, rules, results, analytics, import).
+  // `_own` = plays created by the token's creator. Optional: older tokens
+  // don't carry it (their reads fall back to `courses` read).
+  playgrounds?: {
+    action_create: boolean
+    action_read: boolean
+    action_read_own?: boolean
+    action_update: boolean
+    action_update_own?: boolean
+    action_delete: boolean
+    action_delete_own?: boolean
+  }
+  // Newsletter API (lists, subscribers, segments, campaigns, automations,
+  // settings). Optional: tokens created before newsletters don't carry it.
+  newsletter?: {
+    action_create: boolean
+    action_read: boolean
+    action_update: boolean
+    action_delete: boolean
+  }
+  // CRM integrations (EE): read status, errors, mapping; update starts
+  // syncs, retries and changes the mapping. Optional for older tokens.
+  crm?: {
+    action_read: boolean
+    action_update: boolean
+  }
+  // Agent API (EE): read lists/reads agents and conversations, create starts
+  // conversations and sends messages, delete removes conversations, update
+  // lets the token approve risky actions itself. Optional for older tokens.
+  agent?: {
+    action_create: boolean
+    action_read: boolean
+    action_update: boolean
+    action_delete: boolean
+  }
 }
 
 export interface APIToken {
@@ -167,6 +216,34 @@ export const getDefaultRights = (): APITokenRights => ({
   search: {
     action_read: false,
   },
+  users: {
+    action_create: false,
+    action_read: false,
+    action_update: false,
+    action_delete: false,
+  },
+  roles: {
+    action_create: false,
+    action_read: false,
+    action_update: false,
+    action_delete: false,
+  },
+  newsletter: {
+    action_create: false,
+    action_read: false,
+    action_update: false,
+    action_delete: false,
+  },
+  crm: {
+    action_read: false,
+    action_update: false,
+  },
+  agent: {
+    action_create: false,
+    action_read: false,
+    action_update: false,
+    action_delete: false,
+  },
 })
 
 // Full permissions template
@@ -231,6 +308,45 @@ export const getFullRights = (): APITokenRights => ({
   search: {
     action_read: true,
   },
+  users: {
+    action_create: true,
+    action_read: true,
+    action_update: true,
+    action_delete: true,
+  },
+  roles: {
+    action_create: true,
+    action_read: true,
+    action_update: true,
+    action_delete: true,
+  },
+  playgrounds: {
+    action_create: true,
+    action_read: true,
+    action_read_own: true,
+    action_update: true,
+    action_update_own: true,
+    action_delete: true,
+    action_delete_own: true,
+  },
+  newsletter: {
+    action_create: true,
+    action_read: true,
+    action_update: true,
+    action_delete: true,
+  },
+  crm: {
+    action_read: true,
+    action_update: true,
+  },
+  agent: {
+    // Self-approval (update) is left out of Full Access: a token that approves
+    // its own risky actions has to be chosen under Custom.
+    action_create: true,
+    action_read: true,
+    action_update: false,
+    action_delete: true,
+  },
 })
 
 // Read-only permissions template
@@ -294,6 +410,43 @@ export const getReadOnlyRights = (): APITokenRights => ({
   },
   search: {
     action_read: true,
+  },
+  users: {
+    action_create: false,
+    action_read: true,
+    action_update: false,
+    action_delete: false,
+  },
+  roles: {
+    action_create: false,
+    action_read: true,
+    action_update: false,
+    action_delete: false,
+  },
+  playgrounds: {
+    action_create: false,
+    action_read: true,
+    action_read_own: true,
+    action_update: false,
+    action_update_own: false,
+    action_delete: false,
+    action_delete_own: false,
+  },
+  newsletter: {
+    action_create: false,
+    action_read: true,
+    action_update: false,
+    action_delete: false,
+  },
+  crm: {
+    action_read: true,
+    action_update: false,
+  },
+  agent: {
+    action_create: false,
+    action_read: true,
+    action_update: false,
+    action_delete: false,
   },
 })
 
@@ -388,23 +541,14 @@ export async function regenerateAPIToken(
 }
 
 /**
- * Fetch OpenAPI specification from the backend
+ * Fetch the OpenAPI specification scoped to API token routes.
+ * The public /openapi.json only exists in development mode.
  */
-export async function fetchOpenAPISpec(accessToken?: string) {
-  const url = `${getAPIUrl().replace('/api/v1/', '')}/openapi.json`
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  }
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`
-  }
-
-  const response = await fetch(url, {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  })
+export async function fetchOpenAPISpec(orgId: number, accessToken: string) {
+  const response = await fetch(
+    `${getAPIUrl()}orgs/${orgId}/api-tokens/openapi.json`,
+    RequestBodyWithAuthHeader('GET', null, null, accessToken)
+  )
 
   if (!response.ok) {
     throw new Error('Failed to fetch OpenAPI spec')

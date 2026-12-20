@@ -1,4 +1,5 @@
 import { stripPort, isSubdomainOf, isSameHost, isLocalhost as isLocalhostCheck } from '@services/utils/ts/hostUtils'
+import { safeInternalPath } from '@services/security/url'
 
 // Runtime configuration cache
 let runtimeConfig: Record<string, string> | null = null;
@@ -80,8 +81,9 @@ const getCookieValue = (name: string): string | null => {
 }
 
 // Dynamic config getters - these are functions to ensure runtime values are used
+// Case-insensitive: CLI installs before 1.7.0 wrote "True".
 const getLEARNHOUSE_HTTP_PROTOCOL = () =>
-  (getConfig('NEXT_PUBLIC_LEARNHOUSE_HTTPS') === 'true') ? 'https://' : 'http://'
+  (getConfig('NEXT_PUBLIC_LEARNHOUSE_HTTPS').toLowerCase() === 'true') ? 'https://' : 'http://'
 const getLEARNHOUSE_BACKEND_URL = () => getConfig('NEXT_PUBLIC_LEARNHOUSE_BACKEND_URL', 'http://localhost/')
 const getLEARNHOUSE_DOMAIN = () => {
   // 1. Env var (backward compat for existing deploys)
@@ -104,7 +106,7 @@ const getLEARNHOUSE_TOP_DOMAIN = () => {
   const domain = getLEARNHOUSE_DOMAIN()
   return domain.split(':')[0]
 }
-// PostHog product analytics — opt-in. Telemetry is OFF unless this key is set
+// PostHog product analytics, opt-in. Telemetry is OFF unless this key is set
 // in the deployment env. No separate enable flag: presence of the key IS the switch.
 const getPOSTHOG_KEY = () => getConfig('NEXT_PUBLIC_POSTHOG_KEY', '');
 const getLEARNHOUSE_PLATFORM_URL = (): string | null => {
@@ -141,8 +143,20 @@ export const isOnCustomDomain = (): boolean => {
   return !isSubdomainOf(hostname, domain) && !isSameHost(hostname, domain) && !isLocalhostCheck(hostname)
 }
 
+// Optional server-only backend base (e.g. `http://learnhouse-api-svc:80/`, same
+// shape as NEXT_PUBLIC_LEARNHOUSE_BACKEND_URL). When set, server-side fetches
+// reach the API over the internal network instead of going back out through the
+// public load balancer. Never exposed to the browser.
+const getInternalBackendUrl = (): string | null => {
+  if (typeof window !== 'undefined') return null
+  const value = process.env.LEARNHOUSE_INTERNAL_API_URL
+  return value ? value.replace(/\/+$/, '') : null
+}
+
 // Derive API URL from backend URL (with backward compat for NEXT_PUBLIC_LEARNHOUSE_API_URL)
 const deriveAPIUrl = (): string => {
+  const internalBackendUrl = getInternalBackendUrl()
+  if (internalBackendUrl) return `${internalBackendUrl}/api/v1/`
   // Backward compat: if explicit API URL is set, use it
   const explicitApiUrl = getConfig('NEXT_PUBLIC_LEARNHOUSE_API_URL')
   if (explicitApiUrl) return explicitApiUrl
@@ -169,15 +183,21 @@ export const getServerAPIUrl = () => {
 
 export const getBackendUrl = () => getLEARNHOUSE_BACKEND_URL()
 
+// Server-side only: backend base without a trailing slash, over the internal
+// network when LEARNHOUSE_INTERNAL_API_URL is set. For route handlers that
+// proxy to the API; never use it for URLs sent to the browser.
+export const getServerBackendUrl = (fallback = 'http://localhost/'): string =>
+  getInternalBackendUrl() || (getConfig('NEXT_PUBLIC_LEARNHOUSE_BACKEND_URL') || fallback).replace(/\/+$/, '')
+
 /**
  * Get the upgrade/plan URL for a given org.
  *
  * In SaaS the billing/upgrade hub lives IN-APP on the apex (learnhouse.io
- * /billing) — see app/(hub)/billing. We return an absolute apex URL so an
+ * /billing); see app/(hub)/billing. We return an absolute apex URL so an
  * upgrade CTA rendered inside an org subdomain ({slug}.learnhouse.io) crosses
  * to the root hub; the `.{top_domain}`-scoped session cookie carries the login
  * across the hop. Returns null in OSS/EE, where there is no SaaS billing
- * surface — callers MUST treat null as "hide the upgrade CTA".
+ * surface; callers MUST treat null as "hide the upgrade CTA".
  */
 export const getUpgradeUrl = (orgSlug: string, plan?: string | null): string | null => {
   const mode = getDeploymentMode()
@@ -201,14 +221,14 @@ export const getPlatformUrl = (path: string): string | null => {
   return `${platformUrl}${path}`
 }
 
-// Tenancy mode — the authoritative client-side getter.
+// Tenancy mode: the authoritative client-side getter.
 //
 // Reads the `LH_tenancy` cookie set by the middleware on every request. The
 // cookie is sourced from the backend's instance/info endpoint, so it always
 // reflects the current deployment configuration. Defaults to 'single' when
 // the cookie isn't present (e.g. very first request before middleware runs).
 //
-// We deliberately do NOT consult `NEXT_PUBLIC_LEARNHOUSE_MULTI_ORG` here —
+// We deliberately do NOT consult `NEXT_PUBLIC_LEARNHOUSE_MULTI_ORG` here;
 // stale env vars from older deploys used to override the runtime cookie and
 // produce broken URLs like `default.localhost:3000`. The env var still has
 // effect at backend boot time; that's the only place it should influence
@@ -221,7 +241,7 @@ export const getTenancy = (): TenancyMode => {
   return 'single'
 }
 
-// Backward-compat shim — prefer getTenancy() in new code.
+// Backward-compat shim; prefer getTenancy() in new code.
 export const isMultiOrgModeEnabled = () => getTenancy() === 'multi'
 
 /**
@@ -268,7 +288,7 @@ export const getCustomDomainFromContext = (): string | null => {
 /**
  * Build a URL for a given org's path.
  *
- * Returns a RELATIVE path whenever navigation stays on the current origin —
+ * Returns a RELATIVE path whenever navigation stays on the current origin,
  * which is always the case in single tenancy and almost always in multi
  * tenancy (the user is already on the right subdomain or custom domain).
  * Only when crossing subdomains in multi tenancy do we build an absolute
@@ -279,6 +299,9 @@ export const getCustomDomainFromContext = (): string | null => {
  * the menu to forge a non-existent subdomain like `default.localhost:3000`.
  */
 export const getUriWithOrg = (orgslug: string, path: string) => {
+  path = safeInternalPath(path)
+  // A slug is one DNS label, never a host, URL, or path from search/API data.
+  if (orgslug && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(orgslug)) return path
   const tenancy = getTenancy()
 
   // Client-side
@@ -300,8 +323,8 @@ export const getUriWithOrg = (orgslug: string, path: string) => {
 
     // Safety net: only synthesize an absolute subdomain URL when the user is
     // on the apex base domain itself (e.g. the org-selection screen) or on
-    // some subdomain of it. On any other host — localhost, a host that
-    // doesn't end in `.{baseDomain}` — building `${slug}.${baseDomain}` would
+    // some subdomain of it. On any other host (localhost, a host that
+    // doesn't end in `.{baseDomain}`) building `${slug}.${baseDomain}` would
     // land them on a hostname that may not resolve (e.g. `default.localhost`),
     // so we return a relative path and keep navigation on the current origin.
     //
@@ -314,7 +337,7 @@ export const getUriWithOrg = (orgslug: string, path: string) => {
       return path
     }
 
-    // Crossing subdomains — build an absolute URL with current scheme/port.
+    // Crossing subdomains: build an absolute URL with current scheme/port.
     const protocol = window.location.protocol + '//'
     const port = window.location.port
     const portSuffix = port && port !== '80' && port !== '443' ? `:${port}` : ''
@@ -341,6 +364,37 @@ export const getUriWithOrg = (orgslug: string, path: string) => {
     return `${protocol}${explicitDomain}${path}`
   }
   return path
+}
+
+/**
+ * Same as `getUriWithOrg`, but always returns an absolute URL.
+ *
+ * `getUriWithOrg` intentionally returns a relative path when navigation stays
+ * on the current origin. That is right for in-app links, but wrong for links
+ * meant to be shared outside the app (invite/signup links copied to the
+ * clipboard, emails, ...) where the host must be part of the URL.
+ */
+export const getAbsoluteUriWithOrg = (orgslug: string, path: string) => {
+  const uri = getUriWithOrg(orgslug, path)
+
+  // Already absolute (crossing subdomains, or server-side with a known domain)
+  if (/^https?:\/\//i.test(uri)) {
+    return uri
+  }
+
+  // Client-side: the dashboard is served from the org's own host, so the
+  // current origin is the correct one for the shared link.
+  if (typeof window !== 'undefined') {
+    return `${window.location.origin}${uri}`
+  }
+
+  // Server-side fallback
+  const explicitDomain = getConfig('NEXT_PUBLIC_LEARNHOUSE_DOMAIN')
+  if (explicitDomain) {
+    const protocol = getLEARNHOUSE_HTTP_PROTOCOL()
+    return `${protocol}${explicitDomain}${uri}`
+  }
+  return uri
 }
 
 export const getUriWithoutOrg = (path: string) => {
@@ -370,26 +424,66 @@ export const getMainDomainUri = (path: string) => {
   return `${protocol}${domain}${path}`
 }
 
+/**
+ * The "go home" escape hatch for error and info screens. With several orgs it
+ * is the platform hub on the main domain: on an org host /home is that org's
+ * own page, which may be the very page that failed. Client-side only (reads
+ * the tenancy cookie).
+ */
+export const getPlatformHomeUri = () =>
+  isMultiOrgModeEnabled()
+    // The page's own protocol: the root layout may have failed before the
+    // runtime config (and its HTTPS flag) loaded.
+    ? `${window.location.protocol}//${getLEARNHOUSE_DOMAIN()}/home`
+    : getUriWithoutOrg('/home')
+
 export type DeploymentMode = 'saas' | 'oss' | 'ee'
 
 /**
  * Get the current deployment mode from the LH_mode cookie set by middleware.
  * Single source of truth for mode detection on the frontend.
- * Defaults to 'oss' when cookie is absent (safe fallback — blocks EE features).
+ * Defaults to 'oss' when cookie is absent (safe fallback, blocks EE features).
  */
 export const getDeploymentMode = (): DeploymentMode => {
-  return (getCookieValue('LH_mode') as DeploymentMode) || 'oss'
+  if (typeof window === 'undefined') {
+    // Server render: there is no document.cookie, so use the instance mode the
+    // root layout resolved for this process (see setServerDeploymentMode).
+    // Falling back to 'oss' here made every mode/plan branch render one thing
+    // on the server and another in the browser (React #418 on sign-in pages).
+    return serverDeploymentMode() || 'oss'
+  }
+  // The same value the server rendered with, written on <html> by the root
+  // layout; the cookie is only a fallback (it can be blocked).
+  const fromHtml = asDeploymentMode(document.documentElement?.getAttribute('data-lh-mode'))
+  return fromHtml || asDeploymentMode(getCookieValue('LH_mode')) || 'oss'
+}
+
+function asDeploymentMode(v: unknown): DeploymentMode | null {
+  return v === 'saas' || v === 'ee' || v === 'oss' ? v : null
+}
+
+// The deployment mode is a property of the instance, not of the request, so a
+// process-wide value is safe to share across concurrent server renders.
+const SERVER_MODE_KEY = '__LH_SERVER_DEPLOYMENT_MODE__'
+
+function serverDeploymentMode(): DeploymentMode | null {
+  return asDeploymentMode((globalThis as any)[SERVER_MODE_KEY])
+}
+
+/** Record the instance mode for server renders. Called by the root layout. */
+export function setServerDeploymentMode(mode: DeploymentMode): void {
+  ;(globalThis as any)[SERVER_MODE_KEY] = mode
 }
 
 /**
- * OSS mode — thin wrapper over getDeploymentMode() for backward compatibility.
+ * OSS mode: thin wrapper over getDeploymentMode() for backward compatibility.
  */
 export const isOSSMode = (): boolean => {
   return getDeploymentMode() === 'oss'
 }
 
 /**
- * EE (Enterprise Edition) availability — thin wrapper over getDeploymentMode() for backward compatibility.
+ * EE (Enterprise Edition) availability: thin wrapper over getDeploymentMode() for backward compatibility.
  */
 export const isEEAvailable = (): boolean => {
   return getDeploymentMode() === 'ee'
@@ -408,7 +502,6 @@ export const getDefaultOrg = () => {
   // 3. Default
   return 'default'
 }
-
 
 
 

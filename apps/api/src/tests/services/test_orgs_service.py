@@ -1,4 +1,4 @@
-"""Tests for src/services/orgs/orgs.py — org CRUD functions."""
+"""Tests for src/services/orgs/orgs.py: org CRUD functions."""
 
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
@@ -77,7 +77,9 @@ class TestGetOrgBySlug:
 
         assert isinstance(result, OrganizationRead)
         assert result.slug == "cached-org"
-        mock_rbac.assert_not_called()
+        # The cached read skips the (no-op) "read" gate; the only check left
+        # is the "update" probe that decides whether org.email is returned.
+        assert all(c.args[3] == "update" for c in mock_rbac.call_args_list)
 
     @pytest.mark.asyncio
     async def test_get_org_by_slug_found(self, mock_request, db, org, admin_user):
@@ -360,10 +362,11 @@ class TestOrgConfigUpdates:
         )).scalars().first()
         assert signup == {"detail": "Signup mechanism updated"}
         assert ai == {"detail": "AI configuration updated"}
-        assert landing == {"detail": "Landing object updated"}
+        assert landing["detail"] == "Landing object updated" and landing["page"]["published"]
         assert seo == {"detail": "SEO configuration updated"}
         assert join_mechanism == "inviteOnly"
-        assert stored.config["customization"]["landing"] == {"hero": "Hello"}
+        # Classic landing objects become the published builder home page.
+        assert "landing" not in stored.config["customization"]
         assert (
             stored.config["customization"]["seo"]["default_meta_description"]
             == "SEO desc"
@@ -516,14 +519,40 @@ class TestWipeOrgContent:
         )).first() is not None
 
 
+    @pytest.mark.asyncio
+    async def test_wipe_org_content_refuses_the_demo_org(self, mock_request, db, org, admin_user, course):
+        org.is_demo = True
+        db.add(org)
+        await db.commit()
+        with pytest.raises(HTTPException) as exc:
+            await wipe_org_content(mock_request, org.id, admin_user, db)
+        assert exc.value.status_code == 403
+        assert (await db.exec(select(Course).where(Course.org_id == org.id))).first() is not None
+
+
+class TestPurgeOrg:
+    @pytest.mark.asyncio
+    async def test_purge_org_refuses_the_demo_org(self, db, org):
+        from src.services.orgs.orgs import purge_org
+
+        org.is_demo = True
+        db.add(org)
+        await db.commit()
+        with pytest.raises(HTTPException) as exc:
+            await purge_org(org, db)
+        assert exc.value.status_code == 403
+        assert (await db.exec(select(Organization).where(Organization.id == org.id))).first() is not None
+
+
 # leave_org (self-service member departure)
 class TestLeaveOrg:
     @pytest.mark.asyncio
+    @patch("src.services.orgs.users.track", new_callable=AsyncMock)
     @patch("src.services.orgs.users.dispatch_webhooks", new_callable=AsyncMock)
     @patch("src.services.orgs.users.decrease_feature_usage", new_callable=AsyncMock)
     @patch("src.routers.users._invalidate_session_cache")
     async def test_leave_org_success(
-        self, mock_inv, mock_dec, mock_wh, mock_request, db, org, admin_user, regular_user
+        self, mock_inv, mock_dec, mock_wh, mock_track, mock_request, db, org, admin_user, regular_user
     ):
         # regular_user (non-admin member) leaves; admin_user remains as the admin.
         result = await leave_org(mock_request, org.id, db, regular_user)
@@ -542,10 +571,15 @@ class TestLeaveOrg:
         mock_inv.assert_called_once_with(regular_user.id)
         mock_dec.assert_awaited_once()
         mock_wh.assert_awaited_once()
+        mock_track.assert_awaited_once_with(
+            event_name="user_removed_from_org",
+            org_id=org.id,
+            user_id=regular_user.id,
+        )
 
     @pytest.mark.asyncio
     async def test_leave_org_last_admin_blocked(self, mock_request, db, org, admin_user):
-        # The sole admin cannot leave — would orphan the org.
+        # The sole admin cannot leave; it would orphan the org.
         with pytest.raises(HTTPException) as exc:
             await leave_org(mock_request, org.id, db, admin_user)
         assert exc.value.status_code == 400

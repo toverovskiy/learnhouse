@@ -2,7 +2,8 @@
 
 import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
-import { Cross2Icon } from "@radix-ui/react-icons"
+import { X } from '@phosphor-icons/react'
+import { useTranslation } from "react-i18next"
 
 import { cn } from "@/lib/utils"
 
@@ -27,10 +28,99 @@ const DialogOverlay = React.forwardRef<
 ))
 DialogOverlay.displayName = DialogPrimitive.Overlay.displayName
 
+const DialogCloseButton = () => {
+  const { t } = useTranslation()
+  return (
+    <DialogPrimitive.Close
+      className="absolute end-4 top-4 w-8 h-8 inline-flex items-center justify-center rounded-lg max-md:rounded-full text-neutral-400 hover:text-neutral-900 hover:bg-neutral-100 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-neutral-900/20 disabled:pointer-events-none"
+      aria-label={t('modal.close_dialog')}
+    >
+      <X className="h-4 w-4" weight="bold" />
+      <span className="sr-only">{t('common.close')}</span>
+    </DialogPrimitive.Close>
+  )
+}
+
+/**
+ * Grab handle for the phone bottom-sheet presentation (styles/mobile.css).
+ * Dragging it down past a threshold dismisses the dialog the same way Escape
+ * does, so every dialog's own close handling (onOpenChange, unsaved-change
+ * guards on onEscapeKeyDown) still runs.
+ */
+const SheetHandle = ({ contentRef }: { contentRef: React.RefObject<HTMLDivElement | null> }) => {
+  const startY = React.useRef<number | null>(null)
+  const delta = React.useRef(0)
+
+  const settle = (el: HTMLDivElement, transform: string) => {
+    el.classList.remove('lh-sheet-dragging')
+    el.classList.add('lh-sheet-settling')
+    el.style.transform = transform
+    window.setTimeout(() => el.classList.remove('lh-sheet-settling'), 260)
+  }
+
+  return (
+    <div
+      aria-hidden
+      className="lh-sheet-handle"
+      onPointerDown={(e) => {
+        const el = contentRef.current
+        if (!el || !window.matchMedia('(max-width: 767px)').matches) return
+        startY.current = e.clientY
+        delta.current = 0
+        e.currentTarget.setPointerCapture(e.pointerId)
+        el.classList.add('lh-sheet-dragging')
+      }}
+      onPointerMove={(e) => {
+        const el = contentRef.current
+        if (!el || startY.current === null) return
+        delta.current = Math.max(0, e.clientY - startY.current)
+        el.style.transform = `translateY(${delta.current}px)`
+      }}
+      onPointerUp={() => {
+        const el = contentRef.current
+        if (!el || startY.current === null) return
+        startY.current = null
+        if (delta.current < Math.min(140, el.offsetHeight * 0.3)) {
+          settle(el, '')
+          return
+        }
+        settle(el, 'translateY(100%)')
+        window.setTimeout(() => {
+          // Skip the exit keyframes: the sheet is already off screen.
+          el.style.animation = 'none'
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+          // A dialog that vetoes Escape stays open; bring it back.
+          window.setTimeout(() => {
+            if (el.isConnected && el.dataset.state === 'open') {
+              el.style.animation = ''
+              settle(el, '')
+            }
+          }, 60)
+        }, 200)
+      }}
+      onPointerCancel={() => {
+        const el = contentRef.current
+        startY.current = null
+        if (el) settle(el, '')
+      }}
+    />
+  )
+}
+
 const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
->(({ className, children, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { hideClose?: boolean }
+>(({ className, children, hideClose, ...props }, ref) => {
+  const contentRef = React.useRef<HTMLDivElement | null>(null)
+  const setRefs = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      contentRef.current = node
+      if (typeof ref === 'function') ref(node)
+      else if (ref) ref.current = node
+    },
+    [ref]
+  )
+  return (
   // NOTE: Overlay and Content are rendered as direct, sibling children of
   // DialogPortal. Radix wraps *each* child in <Presence> so it can defer
   // unmount until the exit animation finishes. Wrapping them in a single
@@ -39,7 +129,7 @@ const DialogContent = React.forwardRef<
   <DialogPortal>
     <DialogOverlay />
     <DialogPrimitive.Content
-      ref={ref}
+      ref={setRefs}
       // Centering uses the standalone `translate` CSS property (not `transform`)
       // so the keyframes can animate `scale` and `opacity` independently
       // without ever touching the centering translate. Keeps shrink-to-fit
@@ -60,22 +150,18 @@ const DialogContent = React.forwardRef<
         }
       }}
       className={cn(
-        "lh-modal-content fixed left-[50%] top-[50%] grid w-full max-w-lg gap-0 border border-gray-200/80 bg-white shadow-2xl shadow-black/10 rounded-2xl",
+        "lh-modal-content fixed left-[50%] top-[50%] grid w-full max-w-lg gap-0 bg-white rounded-2xl ring-1 ring-black/5 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.28),0_2px_6px_rgba(0,0,0,0.04)]",
         className
       )}
       {...props}
     >
+      <SheetHandle contentRef={contentRef} />
       {children}
-      <DialogPrimitive.Close
-        className="absolute right-4 top-4 p-1.5 rounded-lg bg-gray-100/80 text-gray-500 hover:bg-gray-200 hover:text-gray-700 transition-colors focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:pointer-events-none"
-        aria-label="Close dialog"
-      >
-        <Cross2Icon className="h-4 w-4" />
-        <span className="sr-only">Close</span>
-      </DialogPrimitive.Close>
+      {!hideClose && <DialogCloseButton />}
     </DialogPrimitive.Content>
   </DialogPortal>
-))
+  )
+})
 DialogContent.displayName = DialogPrimitive.Content.displayName
 
 const DialogHeader = ({
@@ -84,7 +170,7 @@ const DialogHeader = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      "flex flex-col space-y-0 text-center sm:text-left",
+      "flex flex-col space-y-0 text-center sm:text-start",
       className
     )}
     {...props}

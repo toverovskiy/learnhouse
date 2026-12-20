@@ -180,6 +180,58 @@ class TestStorageClientHelpers:
         assert "config" in call_kwargs
 
 
+    @pytest.mark.parametrize(
+        "env, expected",
+        [
+            ({}, "auto"),
+            ({"AWS_DEFAULT_REGION": "eu-west-1"}, "eu-west-1"),
+            ({"AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "eu-west-1"}, "us-west-2"),
+            ({"LEARNHOUSE_S3_API_REGION": "eu-central-1", "AWS_REGION": "us-west-2"}, "eu-central-1"),
+        ],
+    )
+    def test_s3_client_region(self, monkeypatch, env, expected):
+        for key in ("LEARNHOUSE_S3_API_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr(storage_utils, "_s3_client", None)
+        fake_config = _make_config(content_delivery="s3api", endpoint_url="https://s3.test")
+        with patch.object(storage_utils, "get_content_delivery_type", return_value="s3api"), patch.object(
+            storage_utils, "get_learnhouse_config", return_value=fake_config
+        ), patch.object(storage_utils.boto3, "client", return_value=Mock()) as boto_client:
+            storage_utils.get_storage_client()
+        assert boto_client.call_args.kwargs["region_name"] == expected
+        monkeypatch.setattr(storage_utils, "_s3_client", None)
+
+class TestWriteFileContent:
+    def test_writes_under_the_content_root_and_reads_back(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "content").mkdir()
+        with patch.object(storage_utils, "get_content_delivery_type", return_value="filesystem"):
+            assert storage_utils.write_file_content("content/a/b/t.vtt", b"WEBVTT") is True
+            assert storage_utils.read_file_content("content/a/b/t.vtt") == b"WEBVTT"
+
+    @pytest.mark.parametrize("path", ["/etc/x", "content/../../x", "outside/x", ""])
+    def test_rejects_paths_outside_the_content_root(self, tmp_path, monkeypatch, path):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "content").mkdir()
+        with patch.object(storage_utils, "get_content_delivery_type", return_value="filesystem"):
+            assert storage_utils.write_file_content(path, b"x") is False
+
+    def test_os_errors_are_reported_not_raised(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "content").mkdir()
+        with patch.object(storage_utils, "get_content_delivery_type", return_value="filesystem"), \
+             patch("builtins.open", side_effect=OSError("disk full")):
+            assert storage_utils.write_file_content("content/t.vtt", b"x") is False
+
+    def test_s3_mode_uploads(self):
+        with patch.object(storage_utils, "get_content_delivery_type", return_value="s3api"), \
+             patch.object(storage_utils, "upload_to_s3", return_value=True) as upload:
+            assert storage_utils.write_file_content("content/t.vtt", b"x") is True
+        upload.assert_called_once_with("content/t.vtt", b"x")
+
+
 class TestFileReadAndExistenceHelpers:
     def test_read_file_content_covers_filesystem_and_s3_fallbacks(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
@@ -338,9 +390,9 @@ class TestDirectoryHelpers:
             walked = list(storage_utils.walk_directory(str(base_dir)))
 
         assert walked == [
-            (str(base_dir), ["nested"], ["root.txt"]),
-            (str(nested_dir), ["deeper"], ["child.md"]),
-            (str(deeper_dir), [], ["deep.pdf"]),
+            (str(base_dir).replace("\\", "/"), ["nested"], ["root.txt"]),
+            (str(nested_dir).replace("\\", "/"), ["deeper"], ["child.md"]),
+            (str(deeper_dir).replace("\\", "/"), [], ["deep.pdf"]),
         ]
         assert all("\\" not in root for root, _, _ in walked)
 
@@ -379,6 +431,29 @@ class TestDirectoryHelpers:
             ("content/transfer/nested/deeper", [], ["deep.pdf"]),
         ]
         assert all("\\" not in root for root, _, _ in walked)
+
+        # A trailing slash on the base path must not double up in the roots we
+        # yield; the S3 keys built from them would stop resolving.
+        with patch.object(
+            storage_utils,
+            "get_content_delivery_type",
+            return_value="s3api",
+        ), patch.object(
+            storage_utils,
+            "get_storage_client",
+            return_value=s3_client,
+        ), patch.object(
+            storage_utils,
+            "get_s3_bucket_name",
+            return_value="bucket",
+        ):
+            walked = list(storage_utils.walk_directory("content/transfer/"))
+
+        assert walked == [
+            ("content/transfer", ["nested"], ["root.txt", "side.txt"]),
+            ("content/transfer/nested", ["deeper"], ["child.md"]),
+            ("content/transfer/nested/deeper", [], ["deep.pdf"]),
+        ]
 
         s3_client.get_paginator.side_effect = _client_error("500", "list_objects_v2")
         with patch.object(
@@ -657,6 +732,30 @@ class TestUploadAndDeleteHelpers:
             "content/course/nested/child.md",
         }
         assert all("\\" not in key for key in uploaded_paths)
+
+    def test_upload_directory_to_s3_parallel_stops_when_asked(self, tmp_path):
+        import threading
+
+        local_dir = tmp_path / "hls"
+        local_dir.mkdir()
+        for i in range(5):
+            (local_dir / f"seg_{i}.ts").write_bytes(b"x")
+
+        stop = threading.Event()
+        stop.set()
+        with patch.object(storage_utils, "is_s3_enabled", return_value=True), \
+             patch.object(storage_utils, "upload_file_to_s3") as upload_mock:
+            assert storage_utils.upload_directory_to_s3_parallel(
+                str(local_dir), "content/hls", stop=stop
+            ) is False
+            upload_mock.assert_not_called()
+
+        with patch.object(storage_utils, "is_s3_enabled", return_value=True), \
+             patch.object(storage_utils, "upload_file_to_s3", return_value=True) as upload_mock:
+            assert storage_utils.upload_directory_to_s3_parallel(
+                str(local_dir), "content/hls", stop=threading.Event()
+            ) is True
+            assert upload_mock.call_count == 5
 
     def test_get_storage_client_returns_cached_client_inside_lock(self):
         """Cover line 48: inner double-check guard inside the lock returns cached client."""

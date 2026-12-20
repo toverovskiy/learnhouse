@@ -2,7 +2,7 @@
    Enum members are the public API of this registry; they are referenced by
    call-sites across the app, not within this file. */
 /**
- * learnhouse-analytics — central event registry (single source of truth).
+ * learnhouse-analytics: central event registry (single source of truth).
  *
  * Naming convention: `object_action`, snake_case, past-tense verb.
  * - Object first so events cluster by feature in PostHog (course_*, podcast_*, …).
@@ -10,17 +10,29 @@
  * - Toggles carry their resulting state in a property, never two event names
  *   (`course_published_toggled { published }`, not `course_published`/`_unpublished`).
  *
- * The enum VALUE is the wire name sent to the backend sink. Where the canonical
- * PostHog name should differ from the legacy backend name, add an entry to
- * POSTHOG_NAME_OVERRIDES below — call-sites never deal with this.
+ * Every event goes to PostHog. The few listed in BACKEND_EVENTS also go to
+ * the LearnHouse backend, which powers the org analytics dashboards; for
+ * those the enum VALUE is the backend wire name and must match the API's
+ * catalog (apps/api/src/services/analytics/events.py), which drops anything
+ * it doesn't know. Where the PostHog name should differ from the backend
+ * name, add an entry to POSTHOG_NAME_OVERRIDES below; call-sites never deal
+ * with this.
  */
 export enum AnalyticsEvent {
-  // ── Existing events already in code (preserved wire names) ────────────────
+  // ── Org analytics (backend) events; see BACKEND_EVENTS ───────────────────
   CourseViewed = 'course_view',
   ActivityViewed = 'activity_view',
   TimeOnActivity = 'time_on_activity',
   SearchQuery = 'search_query',
   PageViewed = 'page_view',
+  VideoProgress = 'video_progress',
+  PodcastEpisodePlayed = 'podcast_episode_played',
+  PodcastEpisodeProgress = 'podcast_episode_progress',
+  PathViewed = 'path_viewed',
+  LibraryResourceOpened = 'library_resource_opened',
+  // Also backend events, grouped with their feature below: BoardViewed,
+  // PlaygroundViewed, CertificateViewed, AiAssistantOpened, CommunityViewed,
+  // CourseShared, OfferViewed.
 
   // ── Auth & onboarding ─────────────────────────────────────────────────────
   SignupSubmitted = 'signup_submitted',
@@ -30,6 +42,7 @@ export enum AnalyticsEvent {
   LoginSucceeded = 'login_succeeded',
   LoginFailed = 'login_failed',
   LoginGoogleClicked = 'login_google_clicked',
+  LoginRecoveryClicked = 'login_recovery_clicked',
   SignupGoogleClicked = 'signup_google_clicked',
   LoginSsoClicked = 'login_sso_clicked',
   GoogleOauthCallbackCompleted = 'google_oauth_callback_completed',
@@ -42,6 +55,10 @@ export enum AnalyticsEvent {
   OnboardingStepActionClicked = 'onboarding_step_action_clicked',
   OnboardingStepCompleted = 'onboarding_step_completed',
   OnboardingStepSkipped = 'onboarding_step_skipped',
+  OnboardingIntentSelected = 'onboarding_intent_selected',
+  OnboardingVideoPlayed = 'onboarding_video_played',
+  OnboardingVideoFinished = 'onboarding_video_finished',
+  OnboardingFinished = 'onboarding_finished',
   LoginClicked = 'login_clicked',
   SignupClicked = 'signup_clicked',
   LogoutClicked = 'logout_clicked',
@@ -129,14 +146,9 @@ export enum AnalyticsEvent {
   UsergroupUnlinked = 'usergroup_unlinked',
   FolderLinkShared = 'folder_link_shared',
 
-  // ── Search, Copilot, Trail, Certificates, Account ────────────────────────
+  // ── Search, Trail, Certificates, Account ────────────────────────
   SearchExecuted = 'search_executed',
   SearchResultClicked = 'search_result_clicked',
-  CopilotMessageSent = 'copilot_message_sent',
-  CopilotResponseCompleted = 'copilot_response_completed',
-  CopilotResponseFailed = 'copilot_response_failed',
-  CopilotBubbleOpened = 'copilot_bubble_opened',
-  CopilotBubbleMessageSent = 'copilot_bubble_message_sent',
   TrailViewed = 'trail_viewed',
   CertificateViewed = 'certificate_viewed',
   CertificateDownloaded = 'certificate_downloaded',
@@ -160,11 +172,24 @@ export enum AnalyticsEvent {
   OrgDeleted = 'org_deleted',
   PlanPageViewed = 'plan_page_viewed',
   PlanCheckoutInitiated = 'plan_checkout_initiated',
+  // Onboarding v2: goal → name → starter → checklist → plan picker.
+  OnboardingGoalSelected = 'onboarding_goal_selected',
+  OnboardingSlugEdited = 'onboarding_slug_edited',
+  OnboardingStarterChosen = 'onboarding_starter_chosen',
+  OnboardingInviteAccepted = 'onboarding_invite_accepted',
+  OnboardingChecklistAction = 'onboarding_checklist_action',
+  OnboardingChecklistDismissed = 'onboarding_checklist_dismissed',
+  OnboardingFirstPublishCelebrated = 'onboarding_first_publish_celebrated',
+  OnboardingInviteLinkCopied = 'onboarding_invite_link_copied',
+  OnboardingLearnersImported = 'onboarding_learners_imported',
+  PlanPickerViewed = 'plan_picker_viewed',
+  PlanPickerPlanChosen = 'plan_picker_plan_chosen',
+  PlanPickerContinuedFree = 'plan_picker_continued_free',
 
   // ── Store & checkout (buyer) ─────────────────────────────────────────────
   StoreViewed = 'store_viewed',
   StoreOfferCardClicked = 'store_offer_card_clicked',
-  OfferViewed = 'offer_viewed',
+  OfferViewed = 'store_offer_viewed',
   OfferCheckoutStarted = 'offer_checkout_started',
   CheckoutLoginRedirected = 'checkout_login_redirected',
   CheckoutSessionCreated = 'checkout_session_created',
@@ -174,9 +199,14 @@ export enum AnalyticsEvent {
   PaywallGetAccessClicked = 'paywall_get_access_clicked',
 
   // ── Course management (creator) ──────────────────────────────────────────
+  CourseCreateModalOpened = 'course_create_modal_opened',
   CourseCreationTypeSelected = 'course_creation_type_selected',
   CourseCreated = 'course_created',
   AiCourseCreated = 'ai_course_created',
+  // Migration wizard (/dash/courses/migrate). A finished migration also sends
+  // course_created with creation_type 'migrate'.
+  CourseMigrationOrganized = 'course_migration_organized',
+  CourseMigrationFailed = 'course_migration_failed',
   CoursePublishedToggled = 'course_published_toggled',
   CourseChangesSaved = 'course_changes_saved',
   ChapterCreated = 'chapter_created',
@@ -229,7 +259,7 @@ export enum AnalyticsEvent {
   OfferCreated = 'offer_created',
   PaymentsFeatureGateBlocked = 'payments_feature_gate_blocked',
 
-  // Super-admin (/admin) is intentionally NOT tracked — see PostHogAdminGuard.
+  // Backoffice (/backoffice) is intentionally NOT tracked; see PostHogAdminGuard.
 
   // ── Global navigation & cross-cutting ────────────────────────────────────
   CommandPaletteOpened = 'command_palette_opened',
@@ -247,10 +277,55 @@ export enum AnalyticsEvent {
 export const POSTHOG_NAME_OVERRIDES: Partial<Record<AnalyticsEvent, string>> = {
   [AnalyticsEvent.CourseViewed]: 'course_viewed',
   [AnalyticsEvent.ActivityViewed]: 'activity_viewed',
-  [AnalyticsEvent.SearchQuery]: 'search_executed',
-  // PageViewed is emitted to PostHog as the native $pageview via trackPageView,
-  // never through capture(AnalyticsEvent.PageViewed).
+  [AnalyticsEvent.OfferViewed]: 'offer_viewed',
 }
+
+/**
+ * Events the backend accepts from the browser (`POST /signals/batch`). Only
+ * these are sent there; everything else is PostHog-only. Must stay in step
+ * with the web events in the API catalog.
+ */
+export const BACKEND_EVENTS: ReadonlySet<AnalyticsEvent> = new Set([
+  // Accepted from visitors who aren't signed in too
+  AnalyticsEvent.PageViewed,
+  AnalyticsEvent.CourseViewed,
+  AnalyticsEvent.ActivityViewed,
+  AnalyticsEvent.SearchQuery,
+  AnalyticsEvent.PodcastEpisodePlayed,
+  AnalyticsEvent.CourseShared,
+  AnalyticsEvent.OfferViewed,
+  AnalyticsEvent.CommunityViewed,
+  AnalyticsEvent.BoardViewed,
+  AnalyticsEvent.PlaygroundViewed,
+  AnalyticsEvent.PathViewed,
+  AnalyticsEvent.PodcastEpisodeProgress,
+  AnalyticsEvent.CertificateViewed,
+  AnalyticsEvent.LibraryResourceOpened,
+  // Signed-in org members only
+  AnalyticsEvent.TimeOnActivity,
+  AnalyticsEvent.VideoProgress,
+  AnalyticsEvent.AiAssistantOpened,
+])
+
+/** Backend events the API only keeps for signed-in members. */
+export const MEMBER_ONLY_BACKEND_EVENTS: ReadonlySet<AnalyticsEvent> = new Set([
+  AnalyticsEvent.TimeOnActivity,
+  AnalyticsEvent.VideoProgress,
+  AnalyticsEvent.AiAssistantOpened,
+])
+
+/**
+ * Backend events that are not sent to PostHog: PostHog already gets the same
+ * moment from another event (native $pageview, search_executed,
+ * episode_played), or it's too chatty to be worth the volume there.
+ */
+export const BACKEND_ONLY_EVENTS: ReadonlySet<AnalyticsEvent> = new Set([
+  AnalyticsEvent.PageViewed,
+  AnalyticsEvent.SearchQuery,
+  AnalyticsEvent.PodcastEpisodePlayed,
+  AnalyticsEvent.VideoProgress,
+  AnalyticsEvent.PodcastEpisodeProgress,
+])
 
 /**
  * Coarse feature group for an event, attached as the `feature` property so
@@ -267,6 +342,7 @@ const GROUP_PREFIXES: Array<[string, string[]]> = [
   ['playground', ['playground_']],
   ['board', ['board_']],
   ['library', ['library_', 'folder_', 'media_', 'resource_', 'usergroup_']],
+  ['path', ['path_']],
   ['search', ['search_']],
   ['copilot', ['copilot_', 'ai_assistant', 'ai_message']],
   ['certificate', ['certificate_', 'trail_']],
@@ -275,7 +351,7 @@ const GROUP_PREFIXES: Array<[string, string[]]> = [
   ['editor', ['editor_', 'magic_block_', 'ai_editor_']],
   ['org_settings', ['invite_', 'members_', 'api_token_', 'custom_domain_', 'sso_config', 'org_general', 'webhook_', 'signup_mechanism']],
   ['billing', ['feature_gate_', 'upgrade_', 'payments_']],
-  ['admin', ['organization_', 'superadmin_', 'admin_', 'global_analytics']],
+  ['admin', ['organization_', 'backoffice_', 'admin_', 'global_analytics']],
   ['navigation', ['command_palette_', 'dashboard_nav', 'dashboard_entered', 'error_view', 'not_found', 'language_changed', 'feedback_']],
 ]
 

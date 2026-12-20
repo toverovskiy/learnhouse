@@ -1,10 +1,12 @@
+import asyncio
 import logging
 import os
 import importlib
+import time
 from config.config import get_learnhouse_config
 from fastapi import FastAPI
 from sqlmodel import SQLModel, Session
-from sqlalchemy import event
+from sqlalchemy import event, exc as sa_exc
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -58,37 +60,29 @@ if is_testing:
         echo=False,
     )
 else:
-    sql_url = str(learnhouse_config.database_config.sql_connection_string)  # type: ignore
+    from src.core.db_driver import (
+        PSYCOPG,
+        async_connect_args,
+        async_database_url,
+        db_driver,
+        ping,
+        warn_if_server_timezone_not_utc,
+    )
 
-    # Ensure we use the asyncpg driver for PostgreSQL
-    if sql_url.startswith("postgresql+psycopg2://"):
-        sql_url = sql_url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
-    elif sql_url.startswith("postgresql://"):
-        sql_url = sql_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    elif sql_url.startswith("postgres://"):
-        sql_url = sql_url.replace("postgres://", "postgresql+asyncpg://", 1)
+    # LEARNHOUSE_DB_DRIVER picks asyncpg (default) or psycopg 3, whatever
+    # driver the connection string names. See src/core/db_driver.py for why
+    # psycopg is faster behind a transaction-mode pooler.
+    _driver = db_driver()
+    sql_url = async_database_url(
+        str(learnhouse_config.database_config.sql_connection_string),  # type: ignore
+        _driver,
+    )
 
-    # PgBouncer/Supavisor in transaction pool mode recycles backend connections
-    # between client requests, which breaks asyncpg's named prepared statements:
-    # two asyncpg connections independently generate __asyncpg_stmt_N__ and when
-    # PgBouncer routes them to the same backend, the second prepare fails with
-    # DuplicatePreparedStatementError.
-    #
-    # Root cause: asyncpg._prepare() does `named=True if name is None else name`.
-    # When SQLAlchemy calls prepare(query, name=None) (its default), asyncpg
-    # generates named statements (__asyncpg_stmt_N__) even when statement_cache_size=0.
-    # Passing name="" makes named="" (falsy) → asyncpg uses stmt_name='' (unnamed slot).
-    #
-    # All three connect_args are popped by SQLAlchemy's asyncpg dialect before
-    # forwarding to asyncpg.connect(), so they do NOT reach asyncpg as raw kwargs:
-    #   statement_cache_size=0           → disable asyncpg's own per-connection LRU
-    #   prepared_statement_name_func=""  → force unnamed prepared statements
-    #   prepared_statement_cache_size=0  → disable SQLAlchemy's adapter-level LRU
-    _connect_args = {
-        "statement_cache_size": 0,
-        "prepared_statement_name_func": lambda: "",
-        "prepared_statement_cache_size": 0,
-    }
+    # Both drivers are configured so no named prepared statement outlives its
+    # query: PgBouncer/Supavisor in transaction mode hands consecutive
+    # transactions to different backends, where a named statement is either
+    # missing or already taken by another client.
+    _connect_args = async_connect_args(_driver)
 
     # Detect connection poolers (Supavisor, PgBouncer) to use a smaller
     # client-side pool so we don't overwhelm the pooler's upstream limit.
@@ -100,19 +94,20 @@ else:
         or os.getenv("LEARNHOUSE_PGBOUNCER", "").lower() in ("1", "true", "yes")
     )
 
+    # Pre-ping is done by hand below: only for connections that sat idle.
     if is_pooled:
         engine_kwargs = dict(
-            pool_pre_ping=True,
+            pool_pre_ping=False,
             pool_size=5,
             max_overflow=10,
             pool_recycle=1800,
             pool_timeout=30,
             connect_args=_connect_args,
         )
-        logging.info("DB engine: detected connection pooler — using small client-side pool.")
+        logging.info("DB engine (%s): detected connection pooler, using small client-side pool.", _driver)
     else:
         engine_kwargs = dict(
-            pool_pre_ping=True,
+            pool_pre_ping=False,
             pool_size=20,
             max_overflow=10,
             pool_recycle=300,
@@ -122,17 +117,35 @@ else:
 
     engine = create_async_engine(sql_url, echo=False, **engine_kwargs)  # type: ignore
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def receive_connect(dbapi_connection, connection_record):
-        logging.debug("Database connection established")
+    if _driver == PSYCOPG:
 
-    @event.listens_for(engine.sync_engine, "checkout")
-    def receive_checkout(dbapi_connection, connection_record, connection_proxy):
-        logging.debug("Connection checked out from pool")
+        @event.listens_for(engine.sync_engine, "connect")
+        def check_server_timezone(dbapi_connection, connection_record):
+            warn_if_server_timezone_not_utc(dbapi_connection)
+
+    _PING_AFTER_IDLE_SECONDS = float(os.getenv("LEARNHOUSE_DB_PING_AFTER_IDLE_SECONDS", "10"))
 
     @event.listens_for(engine.sync_engine, "checkin")
     def receive_checkin(dbapi_connection, connection_record):
-        logging.debug("Connection returned to pool")
+        connection_record.info["checked_in_at"] = time.monotonic()
+
+    # SQLAlchemy's pool_pre_ping pings on every checkout, and on asyncpg a ping
+    # is BEGIN + a prepared ";" + ROLLBACK: four round trips to the database
+    # before each request does any work (on psycopg one autocommit SELECT 1).
+    # A connection that was in use a moment ago is alive, so only ping the ones
+    # that sat idle long enough for the pooler or a database restart to have
+    # dropped them. A failed ping raises
+    # InvalidatePoolError: the pool hands out a fresh connection and recycles
+    # the others, exactly like pool_pre_ping.
+    @event.listens_for(engine.sync_engine, "checkout")
+    def ping_if_idle(dbapi_connection, connection_record, connection_proxy):
+        checked_in_at = connection_record.info.get("checked_in_at")
+        if checked_in_at is None or time.monotonic() - checked_in_at < _PING_AFTER_IDLE_SECONDS:
+            return
+        try:
+            ping(engine.dialect, dbapi_connection, _driver)
+        except Exception as error:
+            raise sa_exc.InvalidatePoolError() from error
 
 
 _async_session_factory = async_sessionmaker(
@@ -199,14 +212,29 @@ def _register_cache_invalidation_hooks():
         if not session or not target.org_id:
             return
         _ensure_org_config_ids(session).add(target.org_id)
+
+        # The org-by-slug cache carries the whole config blob, so a config write
+        # has to bust it too. The identity map is only a shortcut: a request that
+        # updates OrganizationConfig without ever loading its Organization (the
+        # org-policy endpoints do exactly that) gets a miss here, and a miss is a
+        # None, not an exception. Falling back only on exception therefore left
+        # the slug cache holding the pre-write config until its TTL expired, and
+        # the dashboard, refetching immediately after a save, cached that stale
+        # copy for another five minutes and showed the old values back.
+        slug = None
         try:
             key = sa_inspect(Organization).identity_key_from_primary_key(
                 (target.org_id,)
             )
             org = session.identity_map.get(key)
             if org and org.slug:
-                _ensure_set(session).add(org.slug)
+                slug = org.slug
         except Exception:
+            logging.debug(
+                "Identity-map lookup failed for org_id=%s", target.org_id, exc_info=True
+            )
+
+        if slug is None:
             try:
                 from sqlalchemy import text as sa_text
                 row = connection.execute(
@@ -214,9 +242,12 @@ def _register_cache_invalidation_hooks():
                     {"oid": target.org_id},
                 ).first()
                 if row and row[0]:
-                    _ensure_set(session).add(row[0])
+                    slug = row[0]
             except Exception:
                 logging.debug("Could not look up org slug for config org_id=%s", target.org_id, exc_info=True)
+
+        if slug:
+            _ensure_set(session).add(slug)
 
     sa_event.listen(OrganizationConfig, "after_insert", _orgconfig_changed)
     sa_event.listen(OrganizationConfig, "after_update", _orgconfig_changed)
@@ -338,22 +369,89 @@ if not is_testing:
     except Exception:
         logging.warning("Failed to register cache invalidation hooks", exc_info=True)
 
+# Not a cache hook, so it runs under tests too: editing a course's content
+# moves the course's update_date.
+from src.core.events.content_dates import register_content_date_hooks  # noqa: E402
 
-async def connect_to_db(app: FastAPI):
+register_content_date_hooks()
+
+
+# A saturated connection pooler ("max clients reached in session mode"), a
+# rolling database restart or a brief network blip are all transient: the pod
+# just needs to try again in a moment. Failing the boot instead turns a
+# seconds-long blip into a crash loop, and every restart opens a fresh batch of
+# connections against the pooler that is already out of clients; the outage
+# feeds itself. Retry those, but keep failing fast on permanent errors
+# (bad password, unknown database) where retrying only delays the real signal.
+_STARTUP_CONNECT_ATTEMPTS = int(os.getenv("LEARNHOUSE_DB_STARTUP_ATTEMPTS", "5"))
+_STARTUP_CONNECT_BACKOFF_SECONDS = 2.0
+_PERMANENT_CONNECT_ERROR_MARKERS = (
+    "password authentication failed",
+    "role \"",
+    "does not exist",
+    "no pg_hba.conf entry",
+    "permission denied",
+)
+
+
+def _is_transient_connect_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return not any(marker in message for marker in _PERMANENT_CONNECT_ERROR_MARKERS)
+
+
+async def _bootstrap_schema():
+    # The normal path: migrate (or bootstrap) the schema under a lock, in a
+    # worker thread since Alembic is synchronous. See src/core/migrations.py.
+    if not is_testing:
+        from src.core.migrations import auto_migrate_enabled, ensure_schema
+
+        if auto_migrate_enabled():
+            await asyncio.to_thread(ensure_schema)
+            return
+        logging.info("LEARNHOUSE_AUTO_MIGRATE is off; only creating missing tables")
+
     async with engine.begin() as conn:
-        # Enable pgvector extension for vector similarity search (optional — RAG feature)
+        # Enable pgvector extension for vector similarity search (optional; used by the RAG feature)
         try:
             from sqlalchemy import text
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         except Exception as e:
             logging.warning(
-                "pgvector extension not available — RAG features will be disabled. "
+                "pgvector extension not available; RAG features will be disabled. "
                 "Install pgvector on your PostgreSQL server to enable course chatbot. "
                 "Error: %s", e
             )
         # Create all tables
         if not is_testing:
             await conn.run_sync(SQLModel.metadata.create_all)
+
+
+async def connect_to_db(app: FastAPI):
+    attempts = max(1, _STARTUP_CONNECT_ATTEMPTS)
+    for attempt in range(1, attempts + 1):
+        try:
+            await _bootstrap_schema()
+            break
+        except Exception as e:
+            from src.core.migrations import SchemaMigrationError
+
+            # A failed migration is not a blip: retrying only delays the
+            # crash that keeps this release from serving on the old schema.
+            if attempt >= attempts or isinstance(e, SchemaMigrationError) or not _is_transient_connect_error(e):
+                raise
+            delay = _STARTUP_CONNECT_BACKOFF_SECONDS * attempt
+            logging.warning(
+                "Database not reachable on startup (attempt %s/%s), retrying in %ss: %s",
+                attempt, attempts, delay, e,
+            )
+            # Drop whatever half-open connections the failed attempt left in the
+            # pool so the retry doesn't hand them straight back to us.
+            try:
+                await engine.dispose()
+            except Exception:
+                logging.debug("Engine dispose before retry failed", exc_info=True)
+            await asyncio.sleep(delay)
+
     app.db_engine = engine  # type: ignore
     logging.info("LearnHouse database has been started.")
 

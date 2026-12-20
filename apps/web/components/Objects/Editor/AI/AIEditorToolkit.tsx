@@ -1,18 +1,8 @@
 import React from 'react'
-import learnhouseAI_icon from 'public/learnhouse_ai_simple.png'
+import { useTranslation } from 'react-i18next'
+import { AIMark, AI_DARK_SURFACE } from '@components/Objects/AI/AIBrand'
 import { motion, AnimatePresence } from 'motion/react'
-import Image from 'next/image'
-import {
-  AlertTriangle,
-  BetweenHorizontalStart,
-  FastForward,
-  Feather,
-  FileStack,
-  HelpCircle,
-  Languages,
-  MoreVertical,
-  X,
-} from 'lucide-react'
+import { Warning, RowsPlusBottom, FastForward, Feather, Files, Question, Translate, DotsThreeVertical, X } from '@phosphor-icons/react'
 import { Editor } from '@tiptap/react'
 import {
   AIEditorStateTypes,
@@ -42,6 +32,7 @@ type AIPromptsLabels = {
 }
 
 function AIEditorToolkit(props: AIEditorToolkitProps) {
+  const { t } = useTranslation()
   const dispatchAIEditor = useAIEditorDispatch() as any
   const aiEditorState = useAIEditor() as AIEditorStateTypes
   const is_ai_feature_enabled = useGetAIFeatures({ feature: 'editor' })
@@ -83,27 +74,21 @@ function AIEditorToolkit(props: AIEditorToolkitProps) {
                   <div
                     style={{
                       pointerEvents: 'auto',
-                      background:
-                        'linear-gradient(0deg, rgba(0, 0, 0, 0.2) 0%, rgba(0, 0, 0, 0.2) 100%), radial-gradient(105.16% 105.16% at 50% -5.16%, rgba(255, 255, 255, 0.18) 0%, rgba(0, 0, 0, 0) 100%), rgb(2 1 25 / 98%)',
+                      background: AI_DARK_SURFACE,
                     }}
                     className="rounded-2xl max-w-(--breakpoint-2xl) w-fit shadow-xl ring-1 ring-inset ring-white/10 text-white p-3 flex-col-reverse backdrop-blur-md"
                   >
                     <div className="flex space-x-2">
-                      <div className="pr-1">
+                      <div className="pe-1">
                         <div className="flex w-full space-x-2 font-bold text-white/80 items-center">
-                          <Image
-                            className="outline outline-1 outline-neutral-200/20 rounded-lg"
-                            width={24}
-                            src={learnhouseAI_icon}
-                            alt=""
-                          />
+                          <AIMark size={24} alt="" />
                           <div className="flex items-center">
-                            AI Editor{' '}
-                            <span className="text-[10px] px-2 py-1 rounded-3xl ml-3 bg-white/10 uppercase">
-                              PRE-ALPHA
+                            {t('editor.ai_editor')}{' '}
+                            <span className="text-[10px] px-2 py-1 rounded-3xl ms-3 bg-white/10 uppercase">
+                              {t('editor.ai_toolkit.pre_alpha')}
                             </span>
                           </div>
-                          <MoreVertical className="text-white/50" size={12} />
+                          <DotsThreeVertical className="text-white/50" size={12} />
                         </div>
                       </div>
                       <div className="tools flex space-x-2">
@@ -140,6 +125,7 @@ function AIEditorToolkit(props: AIEditorToolkitProps) {
 }
 
 const UserFeedbackModal = (props: AIEditorToolkitProps) => {
+  const { t } = useTranslation()
   const dispatchAIEditor = useAIEditorDispatch() as any
   const aiEditorState = useAIEditor() as AIEditorStateTypes
   const session = useLHSession() as any
@@ -438,7 +424,7 @@ const UserFeedbackModal = (props: AIEditorToolkitProps) => {
         mass: 0.2,
         velocity: 2,
       }}
-      className="backdrop-blur-md	fixed top-0 left-0 w-full h-full z-overlay flex justify-center items-center "
+      className="backdrop-blur-md	fixed top-0 start-0 w-full h-full z-overlay flex justify-center items-center "
       style={{ pointerEvents: 'none' }}
     >
       <div
@@ -450,12 +436,7 @@ const UserFeedbackModal = (props: AIEditorToolkitProps) => {
         className="backdrop-blur-md	z-modal rounded-2xl max-w-(--breakpoint-2xl) my-10 mx-auto w-[500px] h-[200px] fixed bottom-16 left-1/2 transform -translate-x-1/2 shadow-xl ring-1 ring-inset ring-white/10 text-white p-3 flex-col-reverse"
       >
         <div className="flex space-x-2 justify-center">
-          <Image
-            className="outline outline-1 outline-neutral-200/20 rounded-lg"
-            width={24}
-            src={learnhouseAI_icon}
-            alt=""
-          />
+          <AIMark size={24} alt="" />
         </div>
         <div className="flex h-[115px] justify-center mx-auto antialiased">
           <div className="flex items-center justify-center ">
@@ -468,7 +449,7 @@ const UserFeedbackModal = (props: AIEditorToolkitProps) => {
               onKeyDown={handleKeyPress}
               value={aiEditorState.chatInputValue}
               onChange={handleChange}
-              placeholder="Ask AI"
+              placeholder={t('editor.ai_toolkit.ask_ai')}
               className="ring-1 ring-inset ring-white/20 w-full bg-gray-950/20 rounded-lg outline-hidden px-4 py-2 text-white text-sm placeholder:text-white/30"
             ></input>
             <div
@@ -480,7 +461,7 @@ const UserFeedbackModal = (props: AIEditorToolkitProps) => {
               }
               className="bg-white/10 px-3  rounded-md outline outline-1 outline-neutral-200/20 py-2 hover:bg-white/20 hover:outline-neutral-200/40 delay-75 ease-linear transition-all"
             >
-              <BetweenHorizontalStart
+              <RowsPlusBottom
                 size={20}
                 className="text-white/50 hover:cursor-pointer"
               />
@@ -493,6 +474,7 @@ const UserFeedbackModal = (props: AIEditorToolkitProps) => {
 }
 
 const AiEditorToolButton = (props: any) => {
+  const { t } = useTranslation()
   const dispatchAIEditor = useAIEditorDispatch() as any
 
   const handleToolButtonClick = async (
@@ -537,10 +519,10 @@ const AiEditorToolButton = (props: any) => {
     >
       {props.label === 'Writer' && <Feather size={14} />}
       {props.label === 'ContinueWriting' && <FastForward size={14} />}
-      {props.label === 'MakeLonger' && <FileStack size={14} />}
-      {props.label === 'GenerateQuiz' && <HelpCircle size={14} />}
-      {props.label === 'Translate' && <Languages size={14} />}
-      <span>{props.label}</span>
+      {props.label === 'MakeLonger' && <Files size={14} />}
+      {props.label === 'GenerateQuiz' && <Question size={14} />}
+      {props.label === 'Translate' && <Translate size={14} />}
+      <span>{t(`editor.ai_toolkit.tool_${props.label}`)}</span>
     </button>
   )
 }
@@ -550,6 +532,7 @@ const AiEditorActionScreen = ({
 }: {
   handleOperation: any
 }) => {
+  const { t } = useTranslation()
   const dispatchAIEditor = useAIEditorDispatch() as any
   const aiEditorState = useAIEditor() as AIEditorStateTypes
 
@@ -566,7 +549,7 @@ const AiEditorActionScreen = ({
         !aiEditorState.isWaitingForResponse &&
         !aiEditorState.error.isError && (
           <div className="text-xl text-white/90 font-extrabold space-x-2">
-            <span>Write about...</span>
+            <span>{t('editor.ai_toolkit.write_about')}</span>
           </div>
         )}
       {aiEditorState.selectedTool === 'ContinueWriting' &&
@@ -605,7 +588,7 @@ const AiEditorActionScreen = ({
               }}
               className="flex cursor-pointer space-x-1.5 p-4 mt-4 items-center bg-white/10  rounded-md outline outline-1 outline-neutral-200/20 text-2xl font-semibold text-white/70 hover:bg-white/20 hover:outline-neutral-200/40 delay-75 ease-linear transition-all"
             >
-              <FileStack size={24} />
+              <Files size={24} />
             </div>
           </div>
         )}
@@ -614,11 +597,11 @@ const AiEditorActionScreen = ({
         !aiEditorState.error.isError && (
           <div className="flex flex-col mx-auto justify-center align-middle items-center">
             <div className="mx-auto flex p-2 text-white/80 mt-4 font-bold justify-center text-sm align-middle space-x-6">
-              <p>Translate selected text to </p>
+              <p>{t('editor.ai_toolkit.translate_to')}</p>
               <input
                 value={aiEditorState.chatInputValue}
                 onChange={handleChange}
-                placeholder="Japanese, Arabic, German, etc. "
+                placeholder={t('editor.ai_toolkit.translate_placeholder')}
                 className="ring-1 ring-inset ring-white/20 w-full bg-gray-950/20 rounded-lg outline-hidden px-4 py- text-white text-sm placeholder:text-white/30"
               ></input>
             </div>
@@ -631,7 +614,7 @@ const AiEditorActionScreen = ({
               }}
               className="flex cursor-pointer space-x-1.5 p-4 mt-4 items-center bg-white/10  rounded-md outline outline-1 outline-neutral-200/20 text-2xl font-semibold text-white/70 hover:bg-white/20 hover:outline-neutral-200/40 delay-75 ease-linear transition-all"
             >
-              <Languages size={24} />
+              <Translate size={24} />
             </div>
           </div>
         )}
@@ -657,17 +640,17 @@ const AiEditorActionScreen = ({
               d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
             ></path>
           </svg>
-          <p className="font-bold mt-4 text-white/90">Thinking...</p>
+          <p className="font-bold mt-4 text-white/90">{t('editor.ai_toolkit.thinking')}</p>
         </div>
       )}
 
       {aiEditorState.error.isError && (
         <div className="flex items-center h-auto pt-7">
           <div className="flex flex-col mx-auto w-full space-y-2 p-5 rounded-lg bg-red-500/20 outline outline-1 outline-red-500">
-            <AlertTriangle size={20} className="text-red-500" />
+            <Warning size={20} className="text-red-500" />
             <div className="flex flex-col">
               <h3 className="font-semibold text-red-200">
-                Something wrong happened
+                {t('editor.ai_toolkit.error')}
               </h3>
               <span className="text-red-100 text-sm ">
                 {aiEditorState.error.error_message}

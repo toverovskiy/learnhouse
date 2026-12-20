@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core'
-import { ReactNodeViewRenderer } from '@tiptap/react'
+import { lhNodeView } from '@components/Objects/Editor/core/nodeView'
 import dynamic from 'next/dynamic'
+import { VIDEO_EXTRA_ATTRS } from '../../Blocks/schema/blockAttrs'
 
 const VideoBlockComponent = dynamic(() => import('./VideoBlockComponent'), {
   ssr: false,
@@ -17,6 +18,8 @@ export default Node.create({
       blockObject: {
         default: null,
       },
+      // Added by the blocks redesign; optional, defaults keep old content as-is.
+      ...VIDEO_EXTRA_ATTRS,
     }
   },
 
@@ -33,6 +36,6 @@ export default Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(VideoBlockComponent as any)
+    return lhNodeView(VideoBlockComponent as any)
   },
 })

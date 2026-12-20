@@ -15,7 +15,6 @@ from src.core.events.database import get_db_session
 from src.routers.ai import ai as ai_router_module
 from src.routers.ai import magicblocks as magicblocks_router_module
 from src.routers.ai import rag as rag_router_module
-from src.routers.boards import boards_playground as boards_playground_router_module
 from src.routers.courses import migration as migration_router_module
 
 
@@ -44,31 +43,6 @@ UNAUTH_BILLING_ROUTES = [
             "block_uuid": "x",
             "message": "x",
         },
-    ),
-    (
-        "POST",
-        "/api/v1/boards/playground/start",
-        {
-            "board_uuid": "x",
-            "block_uuid": "x",
-            "prompt": "x",
-            "context": {},
-        },
-    ),
-    (
-        "POST",
-        "/api/v1/boards/playground/iterate",
-        {
-            "session_uuid": "x",
-            "board_uuid": "x",
-            "block_uuid": "x",
-            "message": "x",
-        },
-    ),
-    (
-        "POST",
-        "/api/v1/ai/rag/chat",
-        {"message": "x", "org_slug": "x"},
     ),
     (
         "POST",
@@ -124,9 +98,6 @@ def app(db):
     app.include_router(magicblocks_router_module.router, prefix="/api/v1/ai")
     app.include_router(rag_router_module.router, prefix="/api/v1/ai")
     app.include_router(
-        boards_playground_router_module.router, prefix="/api/v1/boards"
-    )
-    app.include_router(
         migration_router_module.router, prefix="/api/v1/courses"
     )
     app.dependency_overrides[get_db_session] = lambda: db
@@ -151,7 +122,7 @@ async def test_unauth_billing_rejected(client, method, path, body):
 
 
 async def test_unauth_migrate_upload_rejected(client):
-    # Multipart request, not JSON — exercised separately so FastAPI does not
+    # Multipart request, not JSON. Exercised separately so FastAPI does not
     # 422 on the missing file body before the auth dep runs.
     resp = await client.post(
         "/api/v1/courses/migrate/upload?org_id=1",

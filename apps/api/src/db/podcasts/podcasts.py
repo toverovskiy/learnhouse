@@ -3,7 +3,7 @@ from sqlalchemy import Column, ForeignKey, Integer
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 from pydantic import BaseModel
-from src.db.users import UserRead
+from src.db.users import UserReadAuthor
 from src.db.resource_authors import ResourceAuthorshipEnum, ResourceAuthorshipStatusEnum
 
 
@@ -29,7 +29,10 @@ class PodcastSEO(BaseModel):
 
 
 class AuthorWithRole(SQLModel):
-    user: UserRead
+    # SECURITY: authors are returned to every reader of the resource (anonymous
+    # included on public ones), so only the author-chip projection goes out,
+    # never email/is_backoffice_staff/signup_method/extra_metadata.
+    user: UserReadAuthor
     authorship: ResourceAuthorshipEnum
     authorship_status: ResourceAuthorshipStatusEnum
     creation_date: str
@@ -52,6 +55,7 @@ class Podcast(PodcastBase, table=True):
         sa_column=Column(Integer, ForeignKey("organization.id", ondelete="CASCADE"))
     )
     podcast_uuid: str = ""
+    slug: Optional[str] = Field(default=None, max_length=100)
     creation_date: str = ""
     update_date: str = ""
     seo: Optional[dict] = Field(default=None, sa_column=Column(JSONB))
@@ -78,6 +82,7 @@ class PodcastRead(PodcastBase):
     org_id: int = Field(default=None, foreign_key="organization.id")
     authors: List[AuthorWithRole]
     podcast_uuid: str
+    slug: Optional[str] = None
     creation_date: str
     update_date: str
     thumbnail_image: Optional[str] = Field(default="")

@@ -1,30 +1,36 @@
 import crypto from 'node:crypto'
 import type { SetupConfig } from '../types.js'
 import { quoteEnvValue } from '../utils/env-quote.js'
+import { publicUrl } from '../services/stack.js'
+
+export function isIpAddress(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host)
+}
 
 function generateSecret(): string {
   return crypto.randomBytes(32).toString('base64')
 }
 
-export function generateEnvFile(config: SetupConfig): string {
-  const protocol = config.useHttps ? 'https' : 'http'
-  const portSuffix = (config.useHttps && config.httpPort === 443) || (!config.useHttps && config.httpPort === 80)
-    ? ''
-    : `:${config.httpPort}`
-  const baseUrl = `${protocol}://${config.domain}${portSuffix}`
-  const domainWithPort = `${config.domain}${portSuffix}`
+/** Secrets an existing install already uses; re-running setup must keep them
+ *  (sessions, and the collab server's shared key, depend on them). */
+export interface EnvSecrets {
+  nextAuthSecret: string
+  jwtSecret: string
+  collabInternalKey: string
+}
 
-  const topDomain = config.domain === 'localhost'
-    ? 'localhost'
+export function generateEnvFile(config: SetupConfig, existing: Partial<EnvSecrets> = {}): string {
+  const baseUrl = publicUrl(config)
+  const domainWithPort = baseUrl.replace(/^https?:\/\//, '')
+
+  // An IP address has no parent domain to share cookies with.
+  const topDomain = config.domain === 'localhost' || isIpAddress(config.domain)
+    ? config.domain
     : config.domain.split('.').slice(-2).join('.')
 
-  const cookieDomain = config.domain === 'localhost'
-    ? '.localhost'
-    : `.${topDomain}`
-
-  const nextAuthSecret = generateSecret()
-  const jwtSecret = generateSecret()
-  const collabInternalKey = generateSecret()
+  const nextAuthSecret = existing.nextAuthSecret || generateSecret()
+  const jwtSecret = existing.jwtSecret || generateSecret()
+  const collabInternalKey = existing.collabInternalKey || generateSecret()
 
   const lines: string[] = [
     '# LearnHouse Environment Variables',
@@ -47,12 +53,9 @@ export function generateEnvFile(config: SetupConfig): string {
     `NEXT_PUBLIC_LEARNHOUSE_TOP_DOMAIN=${topDomain}`,
     'NEXT_PUBLIC_LEARNHOUSE_MULTI_ORG=False',
     `NEXT_PUBLIC_LEARNHOUSE_DEFAULT_ORG=${config.orgSlug || 'default'}`,
-    `NEXT_PUBLIC_LEARNHOUSE_HTTPS=${config.useHttps ? 'True' : 'False'}`,
+    // The web app compares this to lowercase 'true'.
+    `NEXT_PUBLIC_LEARNHOUSE_HTTPS=${config.useHttps ? 'true' : 'false'}`,
   ]
-
-  if (config.unsplashEnabled && config.unsplashAccessKey) {
-    lines.push(`NEXT_PUBLIC_UNSPLASH_ACCESS_KEY=${quoteEnvValue(config.unsplashAccessKey!)}`)
-  }
 
   lines.push(
     '',
@@ -83,7 +86,12 @@ export function generateEnvFile(config: SetupConfig): string {
     `LEARNHOUSE_REDIS_CONNECTION_STRING=${config.useExternalRedis
       ? quoteEnvValue(config.externalRedisConnectionString!)
       : 'redis://redis:6379/learnhouse'}`,
-    `LEARNHOUSE_COOKIE_DOMAIN=${cookieDomain}`,
+    // Community is single-tenant: cookies stay host-only, so no cookie domain.
+    'LEARNHOUSE_TENANCY=single',
+    `LEARNHOUSE_SSL=${config.useHttps ? 'true' : 'false'}`,
+    `LEARNHOUSE_FRONTEND_DOMAIN=${domainWithPort}`,
+    // Links and logos in emails; uploads are served from the same origin.
+    `LEARNHOUSE_MEDIA_URL=${baseUrl}`,
     'LEARNHOUSE_PORT=9000',
     '',
     '# =============================================================================',
@@ -102,9 +110,9 @@ export function generateEnvFile(config: SetupConfig): string {
     '',
     `COLLAB_INTERNAL_KEY=${collabInternalKey}`,
     `LEARNHOUSE_REDIS_URL=${config.useExternalRedis
-      ? config.externalRedisConnectionString
+      ? quoteEnvValue(config.externalRedisConnectionString!)
       : 'redis://redis:6379'}`,
-    `NEXT_PUBLIC_COLLAB_URL=${config.useHttps ? 'wss' : 'ws'}://${config.domain}${portSuffix}/collab`,
+    `NEXT_PUBLIC_COLLAB_URL=${config.useHttps ? 'wss' : 'ws'}://${domainWithPort}/collab`,
     '',
     '# =============================================================================',
     '# General Settings',
@@ -121,7 +129,7 @@ export function generateEnvFile(config: SetupConfig): string {
       '# AI Configuration',
       '# =============================================================================',
       '',
-      `LEARNHOUSE_GEMINI_API_KEY=${config.geminiApiKey}`,
+      `LEARNHOUSE_GEMINI_API_KEY=${quoteEnvValue(config.geminiApiKey)}`,
       'LEARNHOUSE_IS_AI_ENABLED=True',
     )
   } else {
@@ -144,18 +152,18 @@ export function generateEnvFile(config: SetupConfig): string {
       '# =============================================================================',
       '',
       `LEARNHOUSE_EMAIL_PROVIDER=${provider}`,
-      `LEARNHOUSE_SYSTEM_EMAIL_ADDRESS=${config.systemEmailAddress || `noreply@${config.domain}`}`,
+      `LEARNHOUSE_SYSTEM_EMAIL_ADDRESS=${quoteEnvValue(config.systemEmailAddress || `noreply@${config.domain}`)}`,
     )
 
     if (provider === 'resend' && config.resendApiKey) {
-      lines.push(`LEARNHOUSE_RESEND_API_KEY=${config.resendApiKey}`)
+      lines.push(`LEARNHOUSE_RESEND_API_KEY=${quoteEnvValue(config.resendApiKey)}`)
     }
 
     if (provider === 'smtp') {
-      if (config.smtpHost) lines.push(`LEARNHOUSE_SMTP_HOST=${config.smtpHost}`)
+      if (config.smtpHost) lines.push(`LEARNHOUSE_SMTP_HOST=${quoteEnvValue(config.smtpHost)}`)
       lines.push(`LEARNHOUSE_SMTP_PORT=${config.smtpPort || 587}`)
-      if (config.smtpUsername) lines.push(`LEARNHOUSE_SMTP_USERNAME=${config.smtpUsername}`)
-      if (config.smtpPassword) lines.push(`LEARNHOUSE_SMTP_PASSWORD=${config.smtpPassword}`)
+      if (config.smtpUsername) lines.push(`LEARNHOUSE_SMTP_USERNAME=${quoteEnvValue(config.smtpUsername)}`)
+      if (config.smtpPassword) lines.push(`LEARNHOUSE_SMTP_PASSWORD=${quoteEnvValue(config.smtpPassword)}`)
       lines.push(`LEARNHOUSE_SMTP_USE_TLS=${config.smtpUseTls !== false ? 'True' : 'False'}`)
     }
   }
@@ -168,10 +176,23 @@ export function generateEnvFile(config: SetupConfig): string {
       '# =============================================================================',
       '',
       'LEARNHOUSE_CONTENT_DELIVERY_TYPE=s3api',
-      `LEARNHOUSE_S3_API_BUCKET_NAME=${config.s3BucketName}`,
+      `LEARNHOUSE_S3_API_BUCKET_NAME=${quoteEnvValue(config.s3BucketName)}`,
     )
     if (config.s3EndpointUrl) {
-      lines.push(`LEARNHOUSE_S3_API_ENDPOINT_URL=${config.s3EndpointUrl}`)
+      lines.push(`LEARNHOUSE_S3_API_ENDPOINT_URL=${quoteEnvValue(config.s3EndpointUrl)}`)
+    }
+    // Read by the S3 client (boto3) directly.
+    if (config.s3Region) {
+      lines.push(
+        `AWS_DEFAULT_REGION=${quoteEnvValue(config.s3Region)}`,
+        `LEARNHOUSE_S3_API_REGION=${quoteEnvValue(config.s3Region)}`,
+      )
+    }
+    if (config.s3AccessKeyId && config.s3SecretAccessKey) {
+      lines.push(
+        `AWS_ACCESS_KEY_ID=${quoteEnvValue(config.s3AccessKeyId)}`,
+        `AWS_SECRET_ACCESS_KEY=${quoteEnvValue(config.s3SecretAccessKey)}`,
+      )
     }
   } else {
     lines.push(

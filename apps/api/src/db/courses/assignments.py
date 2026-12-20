@@ -1,4 +1,6 @@
+import json
 from typing import Optional, Dict
+from pydantic import field_validator
 from sqlalchemy import JSON, Column, ForeignKey, Index, UniqueConstraint
 from sqlmodel import Field, SQLModel
 from enum import Enum
@@ -13,12 +15,83 @@ class GradingTypeEnum(str, Enum):
     GPA_SCALE = "GPA_SCALE"
 
 
+class SolutionRevealEnum(str, Enum):
+    """When the assignment's model answer (the "corrigé") becomes readable by
+    the learner.
+
+    NEVER          - never sent to a student (the default: existing assignments
+                     never start handing out a solution on their own).
+    ON_SUBMISSION  - unlocked the moment the learner turns their work in. This
+                     is the formative-assessment mode: hand in the document,
+                     immediately get the worked solution to self-assess against.
+    AFTER_GRADING  - unlocked only once the submission is GRADED, i.e. the
+                     teacher (or the auto-grader) has finished with it.
+    """
+
+    NEVER = "NEVER"
+    ON_SUBMISSION = "ON_SUBMISSION"
+    AFTER_GRADING = "AFTER_GRADING"
+
+
+class AIGradingModeEnum(str, Enum):
+    """How AI grading is used on an assignment.
+
+    OFF      - no AI grading at all (the buttons are hidden, the API refuses).
+    SUGGEST  - a teacher asks for it and gets a draft grade to accept, edit or
+               discard. Nothing runs (or costs credits) unless they ask.
+    AUTO     - every hand-in is graded by AI in the background and the grade
+               is applied, marked as AI-graded. A teacher can still regrade.
+    """
+
+    OFF = "OFF"
+    SUGGEST = "SUGGEST"
+    AUTO = "AUTO"
+
+
+# Caps on the teacher's AI grading rubric (it goes into every grading prompt).
+MAX_AI_GRADING_INSTRUCTIONS_CHARS = 20_000
+MAX_AI_GRADING_TASK_INSTRUCTIONS = 200
+MAX_AI_GRADING_TASK_INSTRUCTION_CHARS = 5_000
+
+
+def _check_ai_grading_instructions(value):
+    if value is not None and len(value) > MAX_AI_GRADING_INSTRUCTIONS_CHARS:
+        raise ValueError(
+            f"ai_grading_instructions must be at most {MAX_AI_GRADING_INSTRUCTIONS_CHARS} characters"
+        )
+    return value
+
+
+def _check_ai_grading_task_instructions(value):
+    """{task uuid: rubric text}; empty lines are dropped."""
+    if value is None:
+        return value
+    if not isinstance(value, dict) or len(value) > MAX_AI_GRADING_TASK_INSTRUCTIONS:
+        raise ValueError("ai_grading_task_instructions must be an object of at most 200 entries")
+    cleaned = {}
+    for key, text in value.items():
+        if not isinstance(key, str) or not isinstance(text, str):
+            raise ValueError("ai_grading_task_instructions maps task uuids to text")
+        if len(text) > MAX_AI_GRADING_TASK_INSTRUCTION_CHARS:
+            raise ValueError(
+                f"each task's AI grading instructions must be at most {MAX_AI_GRADING_TASK_INSTRUCTION_CHARS} characters"
+            )
+        if text.strip():
+            cleaned[key] = text
+    return cleaned
+
+
 class AssignmentBase(SQLModel):
     """Represents the common fields for an assignment."""
 
     title: str
     description: str
-    due_date: str
+    # Optional on purpose. A deadline makes no sense in a self-paced course,
+    # where learners start whenever they enrol, so an assignment may simply not
+    # have one. None (and the empty string an HTML date input clears itself to)
+    # both mean "no deadline": every deadline check treats an unparseable value
+    # as not set, so neither locks anyone out.
+    due_date: Optional[str] = None
     published: Optional[bool] = False
     grading_type: GradingTypeEnum
     # When True, submissions are graded + marked as done automatically on
@@ -26,18 +99,18 @@ class AssignmentBase(SQLModel):
     # which require a human). Teacher can still override by re-grading later.
     auto_grading: Optional[bool] = False
     # When True, the student-facing task views block paste events on code
-    # editors and text inputs. This is a soft deterrent — it can be bypassed
+    # editors and text inputs. This is a soft deterrent; it can be bypassed
     # but it discourages casual AI-assisted copy/paste.
     anti_copy_paste: Optional[bool] = False
     # When True, after a submission is GRADED the student's task view reveals
     # the correct answers (which quiz options were right, the accepted short
     # answer, the expected number, the correct form blanks). Defaults to False
-    # so existing assignments don't start leaking answer keys automatically —
+    # so existing assignments don't start leaking answer keys automatically;
     # the teacher must explicitly opt in.
     show_correct_answers: Optional[bool] = False
     # When True, after a submission is GRADED the student may reset their work
     # and try the assignment again. The retry wipes per-task submissions and
-    # the user submission row back to a fresh state — only the attempt
+    # the user submission row back to a fresh state; only the attempt
     # counter on AssignmentUserSubmission survives, so a future grade
     # replaces the previous one (no submission history is kept).
     allow_retries: Optional[bool] = False
@@ -49,6 +122,32 @@ class AssignmentBase(SQLModel):
     # applies (50 for NUMERIC/PERCENTAGE/PASS_FAIL, 60 for ALPHABET/GPA_SCALE).
     # Nullable so every existing assignment keeps its legacy behavior.
     pass_threshold_percentage: Optional[float] = None
+    # Formative mode. When True this assignment carries no grade at all: the
+    # submit path skips auto-grading, the grading endpoints refuse to run, and
+    # a submission stays in SUBMITTED forever (it is never GRADED). Course
+    # certification treats a turned-in ungraded assignment as satisfied, so an
+    # ungraded assignment never blocks a certificate the way an unmarked graded
+    # one does. grading_type stays on the row but is unused while this is True.
+    ungraded: Optional[bool] = False
+    # The model answer ("corrigé") for the whole assignment: the worked solution
+    # the learner compares their own work against. Free text, plus an optional
+    # uploaded document. Both are withheld from students until
+    # `solution_reveal` says otherwise: the read services blank them out
+    # server-side, so the payload never carries the solution to a learner who
+    # has not unlocked it.
+    solution: Optional[str] = None
+    # Uploaded corrigé document, stored as the on-disk name produced by
+    # `upload_solution_file` (same convention as AssignmentTask.reference_file).
+    solution_file: Optional[str] = None
+    solution_reveal: Optional[SolutionRevealEnum] = SolutionRevealEnum.NEVER
+    # AI grading. The instructions are the teacher's rubric, the only thing the
+    # model takes orders from; the per-task ones are keyed by task uuid. Both
+    # are instructor-only: the read services blank them for learners.
+    ai_grading_mode: Optional[AIGradingModeEnum] = AIGradingModeEnum.SUGGEST
+    ai_grading_instructions: Optional[str] = None
+    ai_grading_task_instructions: Optional[Dict] = Field(
+        default=None, sa_column=Column(JSON)
+    )
 
     org_id: int
     course_id: int
@@ -59,7 +158,12 @@ class AssignmentBase(SQLModel):
 class AssignmentCreate(AssignmentBase):
     """Model for creating a new assignment."""
 
-    pass  # Inherits all fields from AssignmentBase
+    _cap_ai_instructions = field_validator("ai_grading_instructions")(
+        _check_ai_grading_instructions
+    )
+    _cap_ai_task_instructions = field_validator("ai_grading_task_instructions")(
+        _check_ai_grading_task_instructions
+    )
 
 
 class AssignmentRead(AssignmentBase):
@@ -73,6 +177,17 @@ class AssignmentRead(AssignmentBase):
     # build file-ref URLs without a second round-trip per request.
     course_uuid: Optional[str] = None
     activity_uuid: Optional[str] = None
+    # Reveal state of the model answer, computed per-reader by the read
+    # services. `has_solution` says a corrigé exists at all (so the learner
+    # UI can show "submit to unlock" without leaking it); `solution_unlocked`
+    # says this reader is allowed to see it. For an instructor both are True
+    # whenever a corrigé exists.
+    has_solution: Optional[bool] = None
+    solution_unlocked: Optional[bool] = None
+    # Per-status submission tally, filled in only for instructors by the course
+    # listing so the dashboard can show "to grade / graded" on every row
+    # without one submissions request per assignment. None for learners.
+    submission_counts: Optional[dict] = None
 
 
 class AssignmentUpdate(SQLModel):
@@ -81,7 +196,7 @@ class AssignmentUpdate(SQLModel):
     The structural foreign keys (org_id / course_id / chapter_id / activity_id)
     are intentionally NOT exposed here. They locate the assignment inside a
     single tenant/course, and the update endpoint only authorizes against the
-    assignment's *current* course — so accepting client-supplied parents would
+    assignment's *current* course, so accepting client-supplied parents would
     let an instructor reparent an assignment into another org/course they don't
     own. Assignments are created inside a course and never legitimately moved
     across one through this endpoint.
@@ -98,7 +213,22 @@ class AssignmentUpdate(SQLModel):
     allow_retries: Optional[bool] = None
     max_retries: Optional[int] = None
     pass_threshold_percentage: Optional[float] = None
+    ungraded: Optional[bool] = None
+    solution: Optional[str] = None
+    solution_reveal: Optional[SolutionRevealEnum] = None
+    ai_grading_mode: Optional[AIGradingModeEnum] = None
+    ai_grading_instructions: Optional[str] = None
+    ai_grading_task_instructions: Optional[Dict] = Field(
+        default=None, sa_column=Column(JSON)
+    )
     update_date: Optional[str] = None
+
+    _cap_ai_instructions = field_validator("ai_grading_instructions")(
+        _check_ai_grading_instructions
+    )
+    _cap_ai_task_instructions = field_validator("ai_grading_task_instructions")(
+        _check_ai_grading_task_instructions
+    )
 
 
 class Assignment(AssignmentBase, table=True):
@@ -141,7 +271,7 @@ class AssignmentTaskTypeEnum(str, Enum):
     NUMBER_ANSWER = "NUMBER_ANSWER"
     # Headless/custom task: the `contents` JSON (the task definition) and the
     # `task_submission` JSON (the learner answer) are an arbitrary, caller-owned
-    # data object. The server never interprets or auto-grades it — it is graded
+    # data object. The server never interprets or auto-grades it; it is graded
     # manually (or left ungraded), so custom frontends fully control the schema.
     CUSTOM = "CUSTOM"
     OTHER = "OTHER"
@@ -156,12 +286,17 @@ class AssignmentTaskBase(SQLModel):
     reference_file: Optional[str] = None
     assignment_type: AssignmentTaskTypeEnum
     contents: Dict = Field(default_factory=dict, sa_column=Column(JSON))
-    # Internal grading scale for this task. Defaults to 100 — every task is
+    # Internal grading scale for this task. Defaults to 100: every task is
     # graded out of 100 (a percentage). The field stays in the DB because
     # legacy assignments set different values which, when summed, yielded a
     # weighted average. New tasks and the UI always use 100, so the
     # compute_assignment_grade math produces a simple average across tasks.
-    max_grade_value: int = 100
+    # Must be non-negative: a negative max would subtract from the assignment
+    # total, and compute_assignment_grade clamps a non-positive total to a
+    # vacuous pass, so a single negative task could cancel real points and hand
+    # out the certificate. (DB CHECK constraint is a follow-up; the API rejects
+    # it here.)
+    max_grade_value: int = Field(default=100, ge=0)
 
 
 class AssignmentTaskCreate(AssignmentTaskBase):
@@ -175,6 +310,9 @@ class AssignmentTaskRead(AssignmentTaskBase):
 
     id: int
     assignment_task_uuid: str
+    # Position of the task inside its assignment (0-based). None only for
+    # rows created before ordering existed; readers fall back to id order.
+    order: Optional[int] = None
     creation_date: str
     update_date: str
 
@@ -187,7 +325,13 @@ class AssignmentTaskUpdate(SQLModel):
     hint: Optional[str] = None
     assignment_type: Optional[AssignmentTaskTypeEnum] = None
     contents: Optional[Dict] = Field(default=None, sa_column=Column(JSON))
-    max_grade_value: Optional[int] = None
+    max_grade_value: Optional[int] = Field(default=None, ge=0)
+
+
+class AssignmentTaskOrder(SQLModel):
+    """Full ordered list of an assignment's task UUIDs."""
+
+    task_uuids: list[str]
 
 
 class AssignmentTask(AssignmentTaskBase, table=True):
@@ -196,6 +340,7 @@ class AssignmentTask(AssignmentTaskBase, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
 
     assignment_task_uuid: str
+    order: Optional[int] = Field(default=None)
     creation_date: str
     update_date: str
 
@@ -223,6 +368,21 @@ class AssignmentTask(AssignmentTaskBase, table=True):
 
 ## AssignmentTaskSubmission ##
 
+# Learner answers are stored verbatim (CUSTOM tasks are arbitrary JSON) and
+# returned on every grading read. Code tasks carry the source plus test results
+# capped at 1 MB by the code submission endpoint, so this leaves headroom.
+MAX_TASK_SUBMISSION_BYTES = 2 * 1024 * 1024
+
+
+def _check_task_submission_size(value):
+    if value is not None and len(
+        json.dumps(value, default=str).encode("utf-8")
+    ) > MAX_TASK_SUBMISSION_BYTES:
+        raise ValueError(
+            f"task_submission must be at most {MAX_TASK_SUBMISSION_BYTES // (1024 * 1024)} MB"
+        )
+    return value
+
 
 class AssignmentTaskSubmissionBase(SQLModel):
     """Represents the common fields for an assignment task submission."""
@@ -246,7 +406,9 @@ class AssignmentTaskSubmissionBase(SQLModel):
 class AssignmentTaskSubmissionCreate(AssignmentTaskSubmissionBase):
     """Model for creating a new assignment task submission."""
 
-    pass  # Inherits all fields from AssignmentTaskSubmissionBase
+    _cap_task_submission = field_validator("task_submission")(
+        _check_task_submission_size
+    )
 
 
 class AssignmentTaskSubmissionRead(AssignmentTaskSubmissionBase):
@@ -267,6 +429,10 @@ class AssignmentTaskSubmissionUpdate(SQLModel):
     task_submission_grade_feedback: Optional[str] = None
     manually_graded: Optional[bool] = None
     assignment_type: Optional[AssignmentTaskTypeEnum] = None
+
+    _cap_task_submission = field_validator("task_submission")(
+        _check_task_submission_size
+    )
 
 
 class AssignmentTaskSubmission(AssignmentTaskSubmissionBase, table=True):
@@ -390,7 +556,7 @@ class AssignmentUserSubmissionUpdate(SQLModel):
 
 class AssignmentUserSubmission(AssignmentUserSubmissionBase, table=True):
     """Represents the submission status of an assignment for a user."""
-    # One submission row per (user, assignment) — retries reset the row in place
+    # One submission row per (user, assignment); retries reset the row in place
     # rather than inserting a new one. Enforced in the DB so two concurrent
     # submit requests (double-click) can't both INSERT a duplicate row that then
     # splits grading/webhooks across two rows.

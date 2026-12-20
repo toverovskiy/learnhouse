@@ -2,6 +2,7 @@ from typing import List
 from uuid import uuid4
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from src.core.ee_hooks import require_ee_resource_paid_access
 from src.db.organizations import Organization
 from src.db.roles import Role
 from src.db.user_organizations import UserOrganization
@@ -22,7 +23,9 @@ from src.security.rbac import check_resource_access, AccessAction
 from src.security.rbac.constants import ADMIN_OR_MAINTAINER_ROLE_IDS
 from src.security.features_utils.usage import check_feature_access
 from src.services.webhooks.dispatch import dispatch_webhooks
-from src.security.superadmin import is_user_superadmin
+from src.services.analytics import events as analytics_events
+from src.services.analytics.analytics import track
+from src.security.backoffice import is_user_backoffice_staff
 
 
 async def _user_can_view_unpublished_episode(
@@ -40,8 +43,8 @@ async def _user_can_view_unpublished_episode(
 
     acting_user_id = resolve_acting_user_id(current_user)
 
-    # Superadmins can view everything
-    if await is_user_superadmin(acting_user_id, db_session):
+    # Backoffice staff can view everything
+    if await is_user_backoffice_staff(acting_user_id, db_session):
         return True
 
     # Check if user is a resource author of this podcast
@@ -69,6 +72,21 @@ async def _user_can_view_unpublished_episode(
     return False
 
 
+async def _podcasts_enabled(org_id: int, db_session: AsyncSession) -> bool:
+    """Episodes follow the podcast feature (off, or not in the plan after a
+    move to Free, means not found). An org without a config row has never had
+    one taken away, so it isn't blocked here."""
+    from src.db.organization_config import OrganizationConfig
+    from src.security.features_utils.resolve import resolve_feature
+
+    row = (
+        await db_session.execute(select(OrganizationConfig).where(OrganizationConfig.org_id == org_id))
+    ).scalars().first()
+    if row is None:
+        return True
+    return bool(resolve_feature("podcasts", row.config or {}, org_id)["enabled"])
+
+
 async def get_episode(
     request: Request,
     episode_uuid: str,
@@ -88,7 +106,7 @@ async def get_episode(
     podcast_statement = select(Podcast).where(Podcast.id == episode.podcast_id)
     podcast = (await db_session.execute(podcast_statement)).scalars().first()
 
-    if not podcast:
+    if not podcast or not await _podcasts_enabled(podcast.org_id, db_session):
         raise HTTPException(
             status_code=404,
             detail="Podcast not found",
@@ -96,6 +114,7 @@ async def get_episode(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, podcast.podcast_uuid, AccessAction.READ)
+    await require_ee_resource_paid_access(request, db_session, current_user, podcast.podcast_uuid)
 
     # Check if episode is published
     if not episode.published:
@@ -127,6 +146,9 @@ async def get_episodes_by_podcast(
             status_code=404,
             detail="Podcast not found",
         )
+    # Same rule as the podcast itself: off (or not in the plan), not found.
+    if not await _podcasts_enabled(podcast.org_id, db_session):
+        raise HTTPException(status_code=404, detail="Podcast not found")
 
     # Check if user can view unpublished episodes
     can_view_unpublished = False
@@ -167,7 +189,30 @@ async def get_episodes_by_podcast(
 
     episodes = (await db_session.execute(query)).scalars().all()
 
-    return [PodcastEpisodeRead(**episode.model_dump()) for episode in episodes]
+    # A sold podcast still lists its episodes to people who have not bought
+    # it (that is what they are buying), just without the audio.
+    from src.core.ee_hooks import is_ee_resource_locked
+    locked = await is_ee_resource_locked(request, db_session, current_user, podcast.podcast_uuid)
+    return [
+        PodcastEpisodeRead(**{**episode.model_dump(), **({"audio_file": ""} if locked else {})})
+        for episode in episodes
+    ]
+
+
+async def _track_episode_published(
+    podcast: Podcast,
+    episode: PodcastEpisode,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+) -> None:
+    await track(
+        event_name=analytics_events.PODCAST_EPISODE_PUBLISHED,
+        org_id=podcast.org_id,
+        user_id=resolve_acting_user_id(current_user),
+        properties={
+            "podcast_uuid": podcast.podcast_uuid,
+            "episode_uuid": episode.episode_uuid,
+        },
+    )
 
 
 async def create_episode(
@@ -240,6 +285,9 @@ async def create_episode(
     await db_session.commit()
     await db_session.refresh(episode)
 
+    if episode.published:
+        await _track_episode_published(podcast, episode, current_user)
+
     await dispatch_webhooks(
         event_name="podcast_episode_created",
         org_id=podcast.org_id,
@@ -282,6 +330,10 @@ async def update_episode(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, podcast.podcast_uuid, AccessAction.UPDATE)
+    # Same plan gate as adding an episode
+    await check_feature_access("podcasts", podcast.org_id, db_session)
+
+    was_published = bool(episode.published)
 
     # Update only the fields that were passed in
     # Skip empty strings for file fields to prevent accidental clearing
@@ -298,6 +350,9 @@ async def update_episode(
     db_session.add(episode)
     await db_session.commit()
     await db_session.refresh(episode)
+
+    if episode.published and not was_published:
+        await _track_episode_published(podcast, episode, current_user)
 
     return PodcastEpisodeRead(**episode.model_dump())
 
@@ -373,6 +428,8 @@ async def upload_episode_audio_file(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, podcast.podcast_uuid, AccessAction.UPDATE)
+    # Same plan gate as adding an episode
+    await check_feature_access("podcasts", podcast.org_id, db_session)
 
     # Get organization
     org_statement = select(Organization).where(Organization.id == podcast.org_id)
@@ -427,6 +484,8 @@ async def upload_episode_thumbnail_file(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, podcast.podcast_uuid, AccessAction.UPDATE)
+    # Same plan gate as adding an episode
+    await check_feature_access("podcasts", podcast.org_id, db_session)
 
     # Get organization
     org_statement = select(Organization).where(Organization.id == podcast.org_id)
@@ -472,6 +531,8 @@ async def reorder_episodes(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, podcast.podcast_uuid, AccessAction.UPDATE)
+    # Same plan gate as adding an episode
+    await check_feature_access("podcasts", podcast.org_id, db_session)
 
     # Update episode orders
     for item in episode_orders:

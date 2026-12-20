@@ -6,6 +6,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import HTTPException, Request, status
 
+from src.core.ee_hooks import audit_event
 from src.db.api_tokens import (
     APIToken,
     APITokenCreate,
@@ -20,9 +21,11 @@ from src.security.rbac.rbac import (
     authorization_verify_if_user_is_anon,
 )
 from src.security.org_auth import (
+    is_org_member,
     require_org_role_permission,
     get_user_org_role,
 )
+from src.security.backoffice import is_user_backoffice_staff
 from src.security.security import (
     security_hash_token,
     security_token_needs_rehash,
@@ -60,7 +63,7 @@ def _block_api_tokens(current_user) -> None:
     """Block API tokens from managing other API tokens.
 
     SECURITY: Allowing a token to create / read / update / revoke other tokens
-    is a privilege-escalation surface — a low-rights token could spawn a
+    is a privilege-escalation surface: a low-rights token could spawn a
     higher-rights one, or revoke the admin's active token. Token management
     is a human/admin action and must stay behind user authentication.
     """
@@ -68,6 +71,27 @@ def _block_api_tokens(current_user) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API tokens cannot manage other API tokens. Use user authentication.",
+        )
+
+
+def _parse_expires_at(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def _validate_expires_at(value: Optional[str]) -> None:
+    """400 unless ``expires_at`` is empty or an ISO 8601 datetime.
+
+    Authentication refuses a token whose expiry cannot be parsed, so a bad
+    value must be caught here rather than minting a token that never works.
+    """
+    if not value:
+        return
+    try:
+        _parse_expires_at(value)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="expires_at must be an ISO 8601 datetime",
         )
 
 
@@ -84,6 +108,17 @@ def verify_token(provided_token: str, stored_hash: str) -> bool:
     """
     return security_verify_token(provided_token, stored_hash)
 
+
+
+def _audit_fields(token) -> dict:
+    """What an audit log entry compares on a token (never its hash)."""
+    return {
+        "name": token.name,
+        "description": token.description,
+        "rights": token.rights,
+        "expires_at": str(token.expires_at) if token.expires_at else None,
+        "is_active": token.is_active,
+    }
 
 async def create_api_token(
     request: Request,
@@ -119,8 +154,17 @@ async def create_api_token(
             detail="Organization not found",
         )
 
-    # VERIFICATION 3+4: Membership + permission (superadmins bypass)
+    # VERIFICATION 3+4: Membership + permission (backoffice staff bypass)
     await require_org_role_permission(current_user.id, org_id, db_session, "roles", "action_create")
+
+    # A token scoped to the shared demo is a key to the headless /admin surface
+    # for an organization whose "members" are real people who once clicked a
+    # link. From there it reaches the user export, the anonymize endpoint and
+    # the magic-link route. The refresh does sweep minted tokens as drift, but
+    # ten minutes is ample, and a session minted with one outlives the sweep.
+    from src.services.demo.guards import require_not_demo_org
+
+    await require_not_demo_org(org_id, db_session)
 
     # VERIFICATION 5: Validate token name
     if not token_data.name or token_data.name.strip() == "":
@@ -148,6 +192,8 @@ async def create_api_token(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"An active API token with the name '{token_data.name}' already exists in this organization",
         )
+
+    _validate_expires_at(token_data.expires_at)
 
     # VERIFICATION 7: Validate rights structure if provided
     if token_data.rights:
@@ -178,6 +224,11 @@ async def create_api_token(
     db_session.add(api_token)
     await db_session.commit()
     await db_session.refresh(api_token)
+    audit_event(
+        request, action="security.api_token.created", org_id=org_id, actor=current_user,
+        target_type="api_token", target_id=api_token.token_uuid, target_name=api_token.name,
+        before={}, after=_audit_fields(api_token),
+    )
 
     # Return the created response with the full token (only time it's shown!)
     return APITokenCreatedResponse(
@@ -215,7 +266,7 @@ async def list_api_tokens(
             detail="Organization not found",
         )
 
-    # VERIFICATION 3+4: Membership + permission (superadmins bypass)
+    # VERIFICATION 3+4: Membership + permission (backoffice staff bypass)
     await require_org_role_permission(current_user.id, org_id, db_session, "roles", "action_read")
 
     # Get all tokens for the organization
@@ -240,7 +291,7 @@ async def get_api_token(
     # VERIFICATION 1: User must be authenticated
     await authorization_verify_if_user_is_anon(current_user.id)
 
-    # VERIFICATION 2+3: Membership + permission (superadmins bypass).
+    # VERIFICATION 2+3: Membership + permission (backoffice staff bypass).
     # Reading a token record must require the same 'roles' read permission as
     # listing them; otherwise any low-privilege org member could enumerate
     # token metadata (rights, creator, expiry) by guessing UUIDs.
@@ -275,7 +326,7 @@ async def update_api_token(
     # VERIFICATION 1: User must be authenticated
     await authorization_verify_if_user_is_anon(current_user.id)
 
-    # VERIFICATION 2+3: Membership + permission (superadmins bypass)
+    # VERIFICATION 2+3: Membership + permission (backoffice staff bypass)
     await require_org_role_permission(current_user.id, org_id, db_session, "roles", "action_update")
 
     # VERIFICATION 4: Get the token
@@ -291,16 +342,58 @@ async def update_api_token(
             detail="API token not found",
         )
 
+    # A revoked token stays revoked; editing it would only mislead.
+    if not token.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot update a revoked token",
+        )
+
+    # Same name rules as creation: the column holds 100 characters (longer
+    # failed as a 500) and active names are unique within the org.
+    if token_data.name is not None:
+        name = token_data.name.strip()
+        if not name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Token name is required and cannot be empty",
+            )
+        if len(name) > 100:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Token name cannot exceed 100 characters",
+            )
+        duplicate = (await db_session.execute(
+            select(APIToken).where(
+                APIToken.name == name,
+                APIToken.org_id == org_id,
+                APIToken.is_active == True,  # noqa: E712
+                APIToken.id != token.id,
+            )
+        )).scalars().first()
+        if duplicate:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"An active API token with the name '{name}' already exists in this organization",
+            )
+        token_data.name = name
+
+    _validate_expires_at(token_data.expires_at)
+
     # VERIFICATION 5: Validate rights if being updated
     if token_data.rights:
         user_role = await get_user_org_role(current_user.id, org_id, db_session)
         user_rights = user_role.rights if user_role else None
         await validate_rights_structure(token_data.rights, user_rights)
 
-    # Update fields
+    before = _audit_fields(token)
+    # Update fields. ``null`` (or "") clears the two optional fields; for the
+    # others it means "leave as is", as before.
     update_data = token_data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
-        if value is not None:
+        if key in ("expires_at", "description") and not value:
+            setattr(token, key, None)
+        elif value is not None:
             if key == "rights" and isinstance(value, Rights):
                 value = value.model_dump()
             setattr(token, key, value)
@@ -310,6 +403,11 @@ async def update_api_token(
     db_session.add(token)
     await db_session.commit()
     await db_session.refresh(token)
+    audit_event(
+        request, action="security.api_token.updated", org_id=org_id, actor=current_user,
+        target_type="api_token", target_id=token.token_uuid, target_name=token.name,
+        before=before, after=_audit_fields(token),
+    )
 
     return APITokenRead(**token.model_dump())
 
@@ -326,7 +424,7 @@ async def revoke_api_token(
     # VERIFICATION 1: User must be authenticated
     await authorization_verify_if_user_is_anon(current_user.id)
 
-    # VERIFICATION 2+3: Membership + permission (superadmins bypass)
+    # VERIFICATION 2+3: Membership + permission (backoffice staff bypass)
     await require_org_role_permission(current_user.id, org_id, db_session, "roles", "action_delete")
 
     # VERIFICATION 4: Get the token
@@ -348,6 +446,10 @@ async def revoke_api_token(
 
     db_session.add(token)
     await db_session.commit()
+    audit_event(
+        request, action="security.api_token.revoked", org_id=org_id, actor=current_user,
+        target_type="api_token", target_id=token.token_uuid, target_name=token.name,
+    )
 
     return {"message": "API token revoked successfully"}
 
@@ -367,7 +469,7 @@ async def regenerate_api_token(
     # VERIFICATION 1: User must be authenticated
     await authorization_verify_if_user_is_anon(current_user.id)
 
-    # VERIFICATION 2+3: Membership + permission (superadmins bypass)
+    # VERIFICATION 2+3: Membership + permission (backoffice staff bypass)
     await require_org_role_permission(current_user.id, org_id, db_session, "roles", "action_update")
 
     # VERIFICATION 4: Get the token
@@ -389,6 +491,18 @@ async def regenerate_api_token(
             detail="Cannot regenerate a revoked token",
         )
 
+    # A new secret is the token's full authority in the caller's hands, so only
+    # its creator, or someone who already holds every right it carries, gets it.
+    if token.created_by_user_id != current_user.id and not await is_user_backoffice_staff(
+        current_user.id, db_session
+    ):
+        caller_role = await get_user_org_role(current_user.id, org_id, db_session)
+        if cap_token_rights(token.rights, caller_role) != _rights_dict(token.rights):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only regenerate tokens you created or whose rights you hold yourself",
+            )
+
     # Generate new token secret
     full_token, token_prefix, token_hash = generate_api_token()
 
@@ -400,6 +514,10 @@ async def regenerate_api_token(
     db_session.add(token)
     await db_session.commit()
     await db_session.refresh(token)
+    audit_event(
+        request, action="security.api_token.regenerated", org_id=org_id, actor=current_user,
+        target_type="api_token", target_id=token.token_uuid, target_name=token.name,
+    )
 
     # Return with the new full token
     return APITokenCreatedResponse(
@@ -414,6 +532,157 @@ async def regenerate_api_token(
         creation_date=token.creation_date,
         expires_at=token.expires_at,
     )
+
+
+async def _require_api_access_plan(org_id: int, db_session: AsyncSession) -> None:
+    """403 unless ``org_id``'s plan still includes API access.
+
+    Same check (and same plan floor) as the token-management routes; self-
+    hosted modes bypass it there and here alike.
+    """
+    from src.security.features_utils.plan_check import check_org_plan
+    from src.security.features_utils.plans import FEATURE_PLAN_REQUIREMENTS
+
+    try:
+        await check_org_plan(
+            org_id, FEATURE_PLAN_REQUIREMENTS["api_tokens"], "API Access", db_session, feature="api_tokens"
+        )
+    except HTTPException as e:
+        if e.status_code == status.HTTP_403_FORBIDDEN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"API token rejected: {e.detail}",
+            )
+        # No plan on record for the org: refuse rather than assume access.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API token rejected: the organization's plan does not include API access.",
+        )
+
+
+async def _api_token_is_live(api_token: APIToken, db_session: AsyncSession) -> bool:
+    """Whether an active token may still act: not expired, plan still includes
+    API access (403 otherwise), creator still a member of the org."""
+    # An expiry we cannot read fails closed: the admin meant the token to stop
+    # working at some point.
+    if api_token.expires_at:
+        try:
+            expires_at = _parse_expires_at(api_token.expires_at)
+            now = datetime.now(expires_at.tzinfo)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        if now > expires_at:
+            return False
+
+    # API access is a plan feature, so a token minted while the org was on a
+    # qualifying plan stops working once the org drops below it.
+    await _require_api_access_plan(api_token.org_id, db_session)
+
+    # A token acts with its creator's standing in the org: once the creator
+    # has left (or been removed from) the org, the token stops working.
+    return await is_org_member(api_token.created_by_user_id, api_token.org_id, db_session)
+
+
+def _rights_dict(rights) -> dict:
+    """Token rights as a plain ``{bucket: {perm: value}}`` dict."""
+    if not rights:
+        return {}
+    if isinstance(rights, Rights):
+        return rights.model_dump()
+    return {
+        bucket: perms.model_dump() if hasattr(perms, "model_dump") else perms
+        for bucket, perms in rights.items()
+    }
+
+
+def cap_token_rights(token_rights, role) -> dict:
+    """``token_rights`` limited to what ``role`` grants right now.
+
+    Rights are capped against the creator's role when a token is created or
+    edited, but roles change afterwards: a demoted creator's token must not
+    keep the rights it was minted with. A permission survives only when the
+    token grants it as a boolean ``True`` and the role holds it too (token-only
+    buckets are capped by the closest role bucket, as at creation). A role with
+    no rights object is judged like ``require_org_role_permission`` judges it:
+    Admin/Maintainer hold everything, any other role nothing.
+    """
+    from src.security.rbac.constants import ADMIN_OR_MAINTAINER_ROLE_IDS
+
+    role_rights = _rights_dict(getattr(role, "rights", None))
+    unrestricted = role is not None and not role_rights and role.id in ADMIN_OR_MAINTAINER_ROLE_IDS
+    capped: dict = {}
+    for bucket, perms in _rights_dict(token_rights).items():
+        if not isinstance(perms, dict):
+            capped[bucket] = {}
+            continue
+        cap_key = bucket if bucket in role_rights else _TOKEN_BUCKET_CAPS.get(bucket)
+        role_perms = role_rights.get(cap_key) if cap_key else None
+        capped[bucket] = {
+            perm: value is True and (
+                unrestricted or (isinstance(role_perms, dict) and bool(role_perms.get(perm)))
+            )
+            for perm, value in perms.items()
+        }
+    return capped
+
+
+async def _with_creator_capped_rights(api_token: APIToken, db_session: AsyncSession) -> APIToken:
+    """The token as it may act now: its rights capped by its creator's current
+    role in the org. The stored row is never modified; when the cap removes
+    anything, a detached copy carrying the capped rights is returned instead."""
+    rights = getattr(api_token, "rights", None)
+    if not rights:
+        return api_token
+    role = await get_user_org_role(api_token.created_by_user_id, api_token.org_id, db_session)
+    capped = cap_token_rights(rights, role)
+    if capped == _rights_dict(rights):
+        return api_token
+    return APIToken(**{**api_token.model_dump(), "rights": capped})
+
+
+async def get_live_api_token(token_id: int, db_session: AsyncSession) -> Optional[APIToken]:
+    """The token with ``token_id`` if it could still authenticate a request now.
+
+    For credentials a token issued earlier (a sign-in link) that must stop
+    working once the token is revoked, expires or loses its plan.
+    """
+    api_token = (
+        await db_session.execute(
+            select(APIToken).where(
+                APIToken.id == token_id,
+                APIToken.is_active == True,  # noqa: E712
+            )
+        )
+    ).scalars().first()
+    if api_token is None:
+        return None
+    try:
+        if not await _api_token_is_live(api_token, db_session):
+            return None
+    except HTTPException:
+        return None
+    return await _with_creator_capped_rights(api_token, db_session)
+
+
+# How often a busy token's last_used_at is written. Every request used to
+# write it, so an integration calling the API in a loop updated the same row
+# many times a second.
+LAST_USED_WRITE_INTERVAL_SECONDS = 300
+
+
+def last_used_is_stale(last_used_at: Optional[str], now: Optional[datetime] = None) -> bool:
+    """Whether ``last_used_at`` is old enough (or missing or unreadable) to write again."""
+    if not last_used_at:
+        return True
+    try:
+        last = datetime.fromisoformat(str(last_used_at))
+    except ValueError:
+        return True
+    now = now or datetime.now()
+    if last.tzinfo is not None:
+        # A naive ``now`` is local time, which astimezone() understands.
+        now = now.astimezone(last.tzinfo)
+    return (now - last).total_seconds() >= LAST_USED_WRITE_INTERVAL_SECONDS
 
 
 async def validate_api_token_for_auth(
@@ -447,30 +716,40 @@ async def validate_api_token_for_auth(
     if not api_token:
         return None
 
-    # Check if token is expired
-    if api_token.expires_at:
-        try:
-            expires_at = datetime.fromisoformat(api_token.expires_at.replace('Z', '+00:00'))
-            now = datetime.now(expires_at.tzinfo)
-            if now > expires_at:
-                return None
-        except (ValueError, TypeError):
-            # If we can't parse the date, consider it not expired
-            pass
+    if not await _api_token_is_live(api_token, db_session):
+        return None
 
-    # Update last_used_at and opportunistically upgrade legacy hashes.
+    # Update last_used_at (at most every few minutes) and opportunistically
+    # upgrade legacy hashes.
     try:
-        api_token.last_used_at = str(datetime.now())
-        if security_token_needs_rehash(api_token.token_hash):
-            api_token.token_hash = security_hash_token(token)
-        db_session.add(api_token)
-        await db_session.commit()
-        await db_session.refresh(api_token)
+        rehash = security_token_needs_rehash(api_token.token_hash)
+        if rehash or last_used_is_stale(api_token.last_used_at):
+            api_token.last_used_at = str(datetime.now())
+            if rehash:
+                api_token.token_hash = security_hash_token(token)
+            db_session.add(api_token)
+            await db_session.commit()
+            await db_session.refresh(api_token)
     except Exception:
         # Don't fail validation just because we couldn't update last_used_at
         pass
 
-    return api_token
+    return await _with_creator_capped_rights(api_token, db_session)
+
+
+# Token rights buckets that roles don't have, and the role bucket that caps them.
+_TOKEN_BUCKET_CAPS = {
+    "certifications": "courses",
+    "payments": "organizations",
+    "search": "courses",
+    # Newsletter lists, audiences and campaigns (EE): org-level data.
+    "newsletter": "organizations",
+    # CRM integrations (EE): status, mapping, syncs. Org-level data.
+    "crm": "organizations",
+    # Agent API (EE): conversations with Atlas and the copilot; "update" lets
+    # the token approve the agent's risky actions itself. Org-level.
+    "agent": "organizations",
+}
 
 
 async def validate_rights_structure(
@@ -506,34 +785,52 @@ async def validate_rights_structure(
                 detail=f"Missing required right: {required_right}",
             )
 
-        right_data = rights_dict[required_right]
-        if not isinstance(right_data, dict):
+        if not isinstance(rights_dict[required_right], dict):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Right '{required_right}' must be a JSON object",
             )
+
+    # Every flag is a boolean: a truthy non-bool (``1``, ``"yes"``) would slip
+    # past the cap below and still read as granted to a permission lookup. A
+    # non-object extra bucket grants nothing to any reader and is left alone.
+    for right_key, right_data in rights_dict.items():
+        if not isinstance(right_data, dict):
+            continue
+        for perm_key, perm_value in right_data.items():
+            if not isinstance(perm_value, bool):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Permission '{perm_key}' for '{right_key}' must be a boolean",
+                )
 
     # Check that token rights don't exceed user rights
     if user_rights:
         user_rights_dict = user_rights.model_dump() if isinstance(user_rights, Rights) else user_rights
 
         for right_key, right_permissions in rights_dict.items():
-            if right_key in user_rights_dict:
-                user_right_permissions = user_rights_dict[right_key]
+            # Token-only buckets have no role counterpart; cap them by the
+            # closest role bucket so they can't be granted unchecked.
+            cap_key = right_key if right_key in user_rights_dict else _TOKEN_BUCKET_CAPS.get(right_key)
+            # A bucket the creator's role does not carry (e.g. a custom role
+            # saved before "assignments" existed) is a bucket they do not hold.
+            user_right_permissions = user_rights_dict.get(cap_key) if cap_key else None
+            if not isinstance(right_permissions, dict):
+                continue
 
-                for perm_key, perm_value in right_permissions.items():
-                    if isinstance(perm_value, bool) and perm_value:
-                        # The user must explicitly hold this permission to grant
-                        # it. Previously, if the permission key was absent from
-                        # the user's own rights object the check was skipped,
-                        # letting a user mint a token with a permission they do
-                        # not possess. Treat absent/false alike as not-granted.
-                        user_has_perm = (
-                            isinstance(user_right_permissions, dict)
-                            and bool(user_right_permissions.get(perm_key))
+            for perm_key, perm_value in right_permissions.items():
+                if perm_value:
+                    # The user must explicitly hold this permission to grant
+                    # it. Previously, if the permission key was absent from
+                    # the user's own rights object the check was skipped,
+                    # letting a user mint a token with a permission they do
+                    # not possess. Treat absent/false alike as not-granted.
+                    user_has_perm = (
+                        isinstance(user_right_permissions, dict)
+                        and bool(user_right_permissions.get(perm_key))
+                    )
+                    if not user_has_perm:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Cannot grant '{perm_key}' permission for '{right_key}' as you don't have this permission yourself",
                         )
-                        if not user_has_perm:
-                            raise HTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                detail=f"Cannot grant '{perm_key}' permission for '{right_key}' as you don't have this permission yourself",
-                            )

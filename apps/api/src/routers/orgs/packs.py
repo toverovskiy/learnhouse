@@ -1,4 +1,5 @@
 import hmac
+import logging
 import os
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
@@ -11,7 +12,7 @@ from src.db.packs import OrgPackRead
 from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.auth import get_current_user, resolve_acting_user_id
 from src.security.features_utils.packs import AVAILABLE_PACKS
-from src.security.org_auth import is_org_admin
+from src.security.org_auth import is_org_admin, enforce_org_mfa
 from src.services.packs.packs import (
     activate_pack,
     deactivate_pack,
@@ -26,14 +27,41 @@ from src.services.packs.packs import (
 # Internal router (platform-key auth)
 # ============================================================================
 
+logger = logging.getLogger(__name__)
+
+# Set the first time a request arrives with LEARNHOUSE_PLATFORM_API_KEY unset, so
+# the misconfiguration is reported once per process instead of on every request.
+_REPORTED_MISSING_PLATFORM_KEY = False
+
+
 async def verify_platform_key(x_platform_key: str = Header(...)):
+    """Fail-closed guard for the internal packs endpoints.
+
+    Mirrors verify_cloud_internal_key in org_plan.py: every rejection is a 403, so
+    a caller cannot tell an unconfigured server from a wrong key.
+
+    Both emptiness checks are load-bearing. hmac.compare_digest(b"", b"") returns
+    True, so dropping either one makes an unconfigured deployment accept every
+    request on all five internal pack endpoints. Comparison is on bytes because
+    compare_digest rejects non-ASCII str, and header values reach us decoded as
+    latin-1, so an arbitrary caller could otherwise trigger a TypeError.
+    """
+    global _REPORTED_MISSING_PLATFORM_KEY
+
     expected_key = os.getenv("LEARNHOUSE_PLATFORM_API_KEY", "")
-    if not expected_key:
-        raise HTTPException(
-            status_code=500,
-            detail="LEARNHOUSE_PLATFORM_API_KEY is not configured on the server",
+    if not expected_key and not _REPORTED_MISSING_PLATFORM_KEY:
+        _REPORTED_MISSING_PLATFORM_KEY = True
+        logger.error(
+            "LEARNHOUSE_PLATFORM_API_KEY is not set on this deployment: every "
+            "internal pack request is rejected, so pack activation and "
+            "active-user overage billing silently do nothing until it is set."
         )
-    if not hmac.compare_digest(x_platform_key, expected_key):
+
+    if (
+        not expected_key
+        or not x_platform_key
+        or not hmac.compare_digest(x_platform_key.encode(), expected_key.encode())
+    ):
         raise HTTPException(status_code=403, detail="Invalid platform API key")
 
 
@@ -65,7 +93,6 @@ class MarkCancelingRequest(BaseModel):
     responses={
         200: {"description": "Pack activated for the organization.", "model": OrgPackRead},
         403: {"description": "Invalid platform API key"},
-        500: {"description": "LEARNHOUSE_PLATFORM_API_KEY is not configured on the server"},
     },
 )
 async def api_activate_pack(
@@ -88,7 +115,6 @@ async def api_activate_pack(
     responses={
         200: {"description": "Pack marked as canceling.", "model": OrgPackRead},
         403: {"description": "Invalid platform API key"},
-        500: {"description": "LEARNHOUSE_PLATFORM_API_KEY is not configured on the server"},
     },
 )
 async def api_mark_pack_canceling(
@@ -111,7 +137,6 @@ async def api_mark_pack_canceling(
     responses={
         200: {"description": "Pack deactivated.", "model": OrgPackRead},
         403: {"description": "Invalid platform API key"},
-        500: {"description": "LEARNHOUSE_PLATFORM_API_KEY is not configured on the server"},
     },
 )
 async def api_deactivate_pack(
@@ -133,7 +158,6 @@ async def api_deactivate_pack(
     responses={
         200: {"description": "All packs deactivated; returns the number of packs affected."},
         403: {"description": "Invalid platform API key"},
-        500: {"description": "LEARNHOUSE_PLATFORM_API_KEY is not configured on the server"},
     },
 )
 async def api_deactivate_all_packs(
@@ -142,6 +166,31 @@ async def api_deactivate_all_packs(
 ):
     count = await deactivate_all_packs_for_org(org_id, db_session)
     return {"deactivated": count}
+
+
+@internal_router.get(
+    "/{org_id}/active-user-overage",
+    summary="Get active-user overage for an organization (internal)",
+    description=(
+        "Internal endpoint used by the billing platform to pull an "
+        "organization's active-user count and billable overage for a calendar "
+        "month (defaults to the current UTC month). Requires a valid platform "
+        "API key. This endpoint computes the number only; the platform performs "
+        "the Stripe charge."
+    ),
+    responses={
+        200: {"description": "Active-user count, included limit, and overage for the month."},
+        403: {"description": "Invalid platform API key"},
+    },
+)
+async def api_get_active_user_overage(
+    org_id: int,
+    year: int | None = None,
+    month: int | None = None,
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    from src.security.features_utils.active_users import get_active_user_summary
+    return await get_active_user_summary(org_id, db_session, year=year, month=month)
 
 
 # ============================================================================
@@ -165,7 +214,6 @@ class OrgPacksResponse(BaseModel):
 
 class PackSummaryResponse(BaseModel):
     ai_credits: int
-    member_seats: int
     active_pack_count: int
 
 
@@ -199,6 +247,8 @@ async def api_get_org_packs(
 
     if not await is_org_admin(resolve_acting_user_id(current_user), org_id, db_session):
         raise HTTPException(status_code=403, detail="Only organization admins can view packs")
+    # Org-wide two-factor policy, applied after the membership gate.
+    await enforce_org_mfa(resolve_acting_user_id(current_user), org_id, db_session)
 
     active_packs = await get_org_active_packs(org_id, db_session)
     catalog = [
@@ -215,7 +265,7 @@ async def api_get_org_packs(
     summary="Get pack totals summary",
     description=(
         "Return aggregated totals from the organization's active packs "
-        "(AI credits, member seats, and active pack count). Only organization "
+        "(AI credits and active pack count). Only organization "
         "admins can view the summary."
     ),
     responses={
@@ -240,5 +290,7 @@ async def api_get_org_pack_summary(
 
     if not await is_org_admin(resolve_acting_user_id(current_user), org_id, db_session):
         raise HTTPException(status_code=403, detail="Only organization admins can view pack summary")
+    # Org-wide two-factor policy, applied after the membership gate.
+    await enforce_org_mfa(resolve_acting_user_id(current_user), org_id, db_session)
 
     return await get_org_pack_summary(org_id, db_session)

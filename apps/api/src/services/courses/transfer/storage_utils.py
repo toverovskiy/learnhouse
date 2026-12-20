@@ -59,7 +59,7 @@ def _validate_local_path(file_path: str) -> Optional[str]:
 
 @functools.cache
 def get_content_delivery_type() -> str:
-    """Get the configured content delivery type (cached — config doesn't change at runtime)."""
+    """Get the configured content delivery type (cached; config doesn't change at runtime)."""
     learnhouse_config = get_learnhouse_config()
     return learnhouse_config.hosting_config.content_delivery.type
 
@@ -83,9 +83,15 @@ def get_storage_client():
         # Cloudflare R2 requires SigV4 and the "auto" region; without this,
         # botocore falls back to SigV2 for presigned URLs (the legacy
         # AWSAccessKeyId/Signature/Expires form), which R2 rejects with 401.
-        # Overridable via LEARNHOUSE_S3_API_REGION for real AWS S3 / MinIO, which
-        # validate the region against the endpoint.
-        region = os.environ.get("LEARNHOUSE_S3_API_REGION") or "auto"
+        # Overridable via LEARNHOUSE_S3_API_REGION (or the standard AWS region
+        # variables the upload client already reads) for real AWS S3 / MinIO,
+        # which validate the region against the endpoint.
+        region = (
+            os.environ.get("LEARNHOUSE_S3_API_REGION")
+            or os.environ.get("AWS_REGION")
+            or os.environ.get("AWS_DEFAULT_REGION")
+            or "auto"
+        )
         _s3_client = boto3.client(
             "s3",
             endpoint_url=learnhouse_config.hosting_config.content_delivery.s3api.endpoint_url,
@@ -102,7 +108,7 @@ def get_storage_client():
 
 @functools.cache
 def get_s3_bucket_name() -> str:
-    """Get the S3 bucket name from config (cached — config doesn't change at runtime)."""
+    """Get the S3 bucket name from config (cached; config doesn't change at runtime)."""
     learnhouse_config = get_learnhouse_config()
     return learnhouse_config.hosting_config.content_delivery.s3api.bucket_name or "learnhouse-media"
 
@@ -128,7 +134,7 @@ def generate_presigned_get_url(
     every byte through the API.
 
     Returns None when S3 is not enabled, the client is unavailable, or signing
-    fails — callers fall back to streaming the file through the API.
+    fails; callers fall back to streaming the file through the API.
     """
     if not is_s3_enabled():
         return None
@@ -195,6 +201,28 @@ def read_file_content(file_path: str) -> Optional[bytes]:
             with open(safe_path, 'rb') as f:
                 return f.read()
         return None
+
+
+def write_file_content(file_path: str, content: bytes) -> bool:
+    """Write a file under the content root (filesystem or S3).
+
+    Counterpart of :func:`read_file_content`. Returns False when the path is
+    unsafe or the write fails.
+    """
+    if get_content_delivery_type() == "s3api":
+        return upload_to_s3(file_path, content)
+    safe_path = _validate_local_path(file_path)
+    if safe_path is None:
+        logger.warning("Rejected unsafe local file path: %s", file_path)
+        return False
+    try:
+        os.makedirs(os.path.dirname(safe_path), exist_ok=True)
+        with open(safe_path, "wb") as f:
+            f.write(content)
+        return True
+    except OSError as e:
+        logger.error("Error writing %s: %s", file_path, e)
+        return False
 
 
 def file_exists(file_path: str) -> bool:
@@ -332,15 +360,20 @@ def walk_directory(base_path: str):
                 dir_files[dir_rel_path] = set()
             dir_files[dir_rel_path].add(filename)
 
+        # Every root we yield is a storage key prefix, so it stays '/'-joined
+        # regardless of the host os.sep, and a caller-supplied trailing '/'
+        # must not turn into a doubled separator further down.
+        posix_base = base_path.replace(os.sep, '/').rstrip('/')
+
         # Yield root first
         root_files = dir_files.get('', set())
         root_subdirs = sorted([d for d in all_dirs if '/' not in d and d])
         if root_files or root_subdirs:
-            yield base_path, root_subdirs, sorted(root_files)
+            yield posix_base, root_subdirs, sorted(root_files)
 
         # Yield subdirectories
         for dir_rel in sorted(all_dirs):
-            dir_path = os.path.join(base_path, dir_rel)
+            dir_path = f"{posix_base}/{dir_rel}"
             files = sorted(dir_files.get(dir_rel, set()))
             # Find immediate subdirs
             subdirs = sorted([
@@ -353,7 +386,7 @@ def walk_directory(base_path: str):
         # Walk local filesystem
         if os.path.exists(base_path):
             for root, dirs, files in os.walk(base_path):
-                yield root, dirs, files
+                yield root.replace(os.sep, "/"), dirs, files
 
 
 def upload_to_s3(file_path: str, content: bytes) -> bool:
@@ -571,14 +604,23 @@ def upload_directory_to_s3(local_dir: str, s3_prefix: str) -> bool:
     return success
 
 
-def upload_directory_to_s3_parallel(local_dir: str, s3_prefix: str, max_workers: int = 8) -> bool:
+def upload_directory_to_s3_parallel(
+    local_dir: str,
+    s3_prefix: str,
+    max_workers: int = 8,
+    stop: Optional[threading.Event] = None,
+) -> bool:
     """
     Upload an entire directory to S3 with concurrent per-file uploads.
 
-    Same contract as upload_directory_to_s3, but uploads files in parallel —
+    Same contract as upload_directory_to_s3, but uploads files in parallel:
     for directories with many files (e.g. extracted SCORM packages) sequential
     per-file round-trips dominate the wall clock. The cached boto3 client is
     thread-safe.
+
+    ``stop`` lets the caller abandon the upload: once set, files not yet started
+    are skipped and the call returns False. Callers that run this in a thread
+    and then delete ``local_dir`` must set it first.
 
     Returns:
         True if all uploads successful (or S3 not configured), False if any failed
@@ -601,6 +643,42 @@ def upload_directory_to_s3_parallel(local_dir: str, s3_prefix: str, max_workers:
 
     from concurrent.futures import ThreadPoolExecutor
 
+    def _upload(args) -> bool:
+        if stop is not None and stop.is_set():
+            return False
+        return upload_file_to_s3(*args)
+
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        results = pool.map(lambda args: upload_file_to_s3(*args), uploads)
-        return all(results)
+        return all(list(pool.map(_upload, uploads)))
+
+
+def rewrite_sqlite_db_paths(content, old_activity_uuid: str, new_activity_key: str):
+    """Point code blocks' ``sqliteDbPath`` at a copied activity's own files.
+
+    A code block stores the full storage key of its SQLite database
+    (``orgs/{org}/courses/{course}/activities/{activity}/...``). When the
+    activity is cloned or imported its files move under ``new_activity_key``
+    (``orgs/{org}/courses/{course}/activities/{activity}``), so a key under
+    ``old_activity_uuid`` is re-rooted there. Other values are left alone.
+    Returns a new structure; ``content`` is not modified.
+    """
+    if isinstance(content, list):
+        return [rewrite_sqlite_db_paths(item, old_activity_uuid, new_activity_key) for item in content]
+    if not isinstance(content, dict):
+        return content
+    rewritten = {
+        k: rewrite_sqlite_db_paths(v, old_activity_uuid, new_activity_key)
+        for k, v in content.items()
+    }
+    path = content.get("sqliteDbPath")
+    if isinstance(path, str):
+        parts = path.split("/")
+        if (
+            len(parts) > 6
+            and parts[0] == "orgs"
+            and parts[2] == "courses"
+            and parts[4] == "activities"
+            and parts[5] == old_activity_uuid
+        ):
+            rewritten["sqliteDbPath"] = "/".join([new_activity_key, *parts[6:]])
+    return rewritten

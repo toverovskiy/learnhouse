@@ -652,7 +652,11 @@ class TestCustomDomainDeletionAndListing:
 
 class TestResolveAndSslStatus:
     @pytest.mark.asyncio
-    async def test_resolve_org_by_domain_variants(self, db, org):
+    async def test_resolve_org_by_domain_variants(self, db, org, monkeypatch):
+        # Custom domains only resolve in EE/SaaS; OSS refuses them.
+        monkeypatch.setattr(
+            "src.security.features_utils.plan_check.get_deployment_mode", lambda: "ee"
+        )
         verified = await _make_custom_domain(
             db,
             org.id,
@@ -756,7 +760,7 @@ class TestResolveAndSslStatus:
             "src.services.orgs.custom_domains.ssl.create_default_context",
             return_value=fake_context,
         ), patch(
-            "src.services.orgs.custom_domains.socket.create_connection",
+            "src.services.orgs.custom_domains.connect_validated",
             return_value=_FakeSocket(),
         ) as mock_connect:
             active_result = await check_domain_ssl_status(
@@ -777,7 +781,7 @@ class TestResolveAndSslStatus:
             "src.services.orgs.custom_domains.ssl.create_default_context",
             return_value=fake_context_invalid,
         ), patch(
-            "src.services.orgs.custom_domains.socket.create_connection",
+            "src.services.orgs.custom_domains.connect_validated",
             return_value=_FakeSocket(),
         ):
             invalid_result = await check_domain_ssl_status(
@@ -789,7 +793,7 @@ class TestResolveAndSslStatus:
             )
 
         with patch(
-            "src.services.orgs.custom_domains.socket.create_connection",
+            "src.services.orgs.custom_domains.connect_validated",
             side_effect=ConnectionRefusedError("refused"),
         ):
             provisioning_result = await check_domain_ssl_status(
@@ -809,7 +813,7 @@ class TestResolveAndSslStatus:
         assert active_result["status"] == "active"
         assert active_result["expires"] == "Jan 01 00:00:00 2030 GMT"
         assert active_result["issuer"] == "Lets Encrypt"
-        mock_connect.assert_called_once_with((verified.domain, 443), timeout=5)
+        mock_connect.assert_called_once_with(verified.domain, 443, timeout=5)
         assert invalid_result["has_ssl"] is False
         assert invalid_result["status"] == "invalid"
         assert "invalid certificate" in invalid_result["message"]
@@ -820,7 +824,7 @@ class TestResolveAndSslStatus:
         }
 
         with patch(
-            "src.services.orgs.custom_domains.socket.create_connection",
+            "src.services.orgs.custom_domains.connect_validated",
             side_effect=RuntimeError("ssl boom"),
         ):
             unknown_result = await check_domain_ssl_status(
@@ -866,13 +870,13 @@ class TestResolveAndSslStatus:
                 "URL https://imds.example.com resolves to blocked address range (169.254.169.254)"
             ),
         ), patch(
-            "src.services.orgs.custom_domains.socket.create_connection"
+            "src.services.orgs.custom_domains.connect_validated"
         ) as socket_mock:
             result = await check_domain_ssl_status(
                 mock_request, db, org.id, domain.domain_uuid, admin_user
             )
 
-        # Socket must never have been touched — this is the whole point.
+        # Socket must never have been touched; this is the whole point.
         socket_mock.assert_not_called()
         assert result["has_ssl"] is False
         assert result["status"] == "invalid"
@@ -905,7 +909,7 @@ class TestResolveAndSslStatus:
                     admin_user,
                 )
         with patch(
-            "src.services.orgs.custom_domains.require_org_admin",
+            "src.services.orgs.custom_domains.require_org_role_permission",
             return_value=None,
         ):
             with pytest.raises(HTTPException) as verify_org_exc:

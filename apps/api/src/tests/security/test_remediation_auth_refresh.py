@@ -60,7 +60,7 @@ def _patch_happy_path(payload):
 async def test_refresh_rejects_token_issued_before_password_change(client):
     """
     F-02: a refresh token issued at time T is invalid after the user changes
-    their password at time T+1 — stolen-token-survives-password-rotation gap.
+    their password at time T+1 (the stolen-token-survives-password-rotation gap).
     """
     token_iat = 1_000_000_000
     password_changed_at = datetime.fromtimestamp(token_iat + 3600, tz=timezone.utc)
@@ -188,6 +188,7 @@ async def test_refresh_replay_outside_grace_window_revokes(client):
          patch("src.routers.auth._is_token_revoked_for_user", return_value=False), \
          patch("src.routers.auth._mark_refresh_jti_used", return_value=False), \
          patch("src.routers.auth._get_refresh_grace", return_value=None), \
+         patch("src.routers.auth._get_refresh_successor", return_value=None), \
          patch("asyncio.sleep", new_callable=AsyncMock), \
          patch("src.routers.auth.revoke_user_sessions_before") as revoke_mock:
         response = await client.get(

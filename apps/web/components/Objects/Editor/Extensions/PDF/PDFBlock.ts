@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core'
-import { ReactNodeViewRenderer } from '@tiptap/react'
+import { lhNodeView } from '@components/Objects/Editor/core/nodeView'
 import dynamic from 'next/dynamic'
+import { PDF_EXTRA_ATTRS } from '../../Blocks/schema/blockAttrs'
 
 const PDFBlockComponent = dynamic(() => import('./PDFBlockComponent'), {
   ssr: false,
@@ -17,6 +18,12 @@ export default Node.create({
       blockObject: {
         default: null,
       },
+      // Pixel height chosen by dragging the handle; null = DEFAULT_PDF_HEIGHT.
+      pdfHeight: {
+        default: null,
+      },
+      // Added by the blocks redesign; optional, defaults keep old content as-is.
+      ...PDF_EXTRA_ATTRS,
     }
   },
 
@@ -33,6 +40,6 @@ export default Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(PDFBlockComponent as any)
+    return lhNodeView(PDFBlockComponent as any)
   },
 })

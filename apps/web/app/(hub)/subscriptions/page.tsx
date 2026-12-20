@@ -9,7 +9,7 @@ import { Toaster, toast } from 'react-hot-toast'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import UserAvatar from '@components/Objects/UserAvatar'
 import { getAPIUrl } from '@services/config/config'
-import { getOrgLogoMediaDirectory } from '@services/media/media'
+import OrgSquareLogo from '@components/Objects/Org/OrgSquareLogo'
 import { apiFetch } from '@services/utils/ts/requests'
 import { billingPortal, fetchSubscription } from '../billing/_lib/billingClient'
 import { findPlan, resolvePlanIdFromOrg } from '../billing/_lib/plans'
@@ -89,19 +89,18 @@ function OrgSubscriptionRow({ org, enabled }: { org: any; enabled: boolean }) {
       href={`/billing?org=${org.slug}`}
       className="relative flex items-center p-4 bg-white rounded-2xl nice-shadow hover:shadow-lg transition-all group"
     >
-      {org.logo_image ? (
-        <img
-          src={getOrgLogoMediaDirectory(org.org_uuid, org.logo_image)}
-          alt={org.name}
-          className="w-11 h-11 rounded-xl object-cover flex-shrink-0 ring-1 ring-inset ring-black/5"
+      <div className="w-11 h-11 rounded-xl bg-white overflow-hidden flex items-center justify-center flex-shrink-0 ring-1 ring-inset ring-black/5">
+        <OrgSquareLogo
+          org={org}
+          fallback={
+            <div className="w-full h-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center text-gray-700 font-bold text-lg">
+              {initial}
+            </div>
+          }
         />
-      ) : (
-        <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center text-gray-700 font-bold text-lg flex-shrink-0 ring-1 ring-inset ring-black/5">
-          {initial}
-        </div>
-      )}
+      </div>
 
-      <div className="ml-3 flex-1 min-w-0">
+      <div className="ms-3 flex-1 min-w-0">
         <div className="font-semibold text-gray-900 tracking-tight truncate">{org.name}</div>
         <div className="mt-1 flex items-center gap-2 flex-wrap">
           {subLoading ? (
@@ -120,16 +119,16 @@ function OrgSubscriptionRow({ org, enabled }: { org: any; enabled: boolean }) {
         </div>
       </div>
 
-      <span className="ml-3 hidden sm:flex items-center gap-1 text-xs font-semibold text-black/40 group-hover:text-black/70 transition-colors flex-shrink-0">
+      <span className="ms-3 hidden sm:flex items-center gap-1 text-xs font-semibold text-black/40 group-hover:text-black/70 transition-colors flex-shrink-0">
         {t('subscriptions.manage_plan', { defaultValue: 'Manage plan' })}
         <ChevronRight
           size={16}
-          className="group-hover:translate-x-0.5 transition-transform"
+          className="group-hover:translate-x-0.5 rtl:group-hover:-translate-x-0.5 transition-transform"
         />
       </span>
       <ChevronRight
         size={18}
-        className="ml-3 sm:hidden text-black/25 group-hover:text-black/60 transition-all flex-shrink-0"
+        className="ms-3 sm:hidden text-black/25 group-hover:text-black/60 transition-all flex-shrink-0"
       />
     </Link>
   )
@@ -164,7 +163,7 @@ function SubscriptionsClient() {
     if (portalLoading) return
     setPortalLoading(true)
     try {
-      // Sends no orgId/email — the route derives identity from the session cookie.
+      // Sends no orgId/email; the route derives identity from the session cookie.
       const { url } = await billingPortal()
       if (url) {
         window.location.href = url
@@ -185,9 +184,9 @@ function SubscriptionsClient() {
 
   return (
     <div className="fixed inset-0 z-[100] bg-white overflow-y-auto">
-      <Toaster />
+      <Toaster toastOptions={{ className: 'lh-toast' }} />
       <div className="relative min-h-screen">
-        {/* Blueprint grid — fades in from bottom */}
+        {/* Blueprint grid, fades in from bottom */}
         <div
           className="absolute inset-0 pointer-events-none z-0"
           style={{

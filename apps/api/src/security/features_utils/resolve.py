@@ -4,27 +4,39 @@ Central feature resolution logic (v2 config).
 4-layer resolution: deployment mode → plan config → overrides → purchased packs → admin toggles.
 """
 
-from src.core.deployment_mode import get_deployment_mode, EE_ONLY_FEATURES
+from src.core.deployment_mode import get_deployment_mode, EE_ONLY_FEATURES, OSS_BLOCKED_FEATURES, is_ee_feature_licensed
 from src.security.features_utils.plans import (
     FEATURE_PLAN_REQUIREMENTS,
     get_plan_feature_config,
+    get_upgrade_plan,
     is_paying_plan,
 )
 
 
-# Features that are always on (no admin toggle — cannot be disabled)
-ALWAYS_ON_FEATURES = {"courses", "usergroups", "assignments"}
+# Features an org admin can turn on/off from its Features settings.
+ORG_TOGGLEABLE_FEATURES = {
+    "boards", "communities", "folders", "live_sessions", "paths", "payments",
+    "playgrounds", "podcasts", "newsletter",
+}
 
-# Always-on features that have plan-based limits (not unlimited)
-# These are always enabled but their limit comes from the plan config
-ALWAYS_ON_WITH_LIMITS = {"courses"}
+# Features that are always on (no admin toggle, cannot be disabled).
+# User groups are not: they need the Standard plan (require_plan_for_usergroups
+# on the /usergroups routers), and resolving them as always-on made the web
+# offer them to Free orgs only for every call to come back 403.
+ALWAYS_ON_FEATURES = {"courses", "assignments"}
+
+# Always-on features that have plan-based limits (not unlimited). These are
+# always enabled but their limit comes from the plan config. Every always-on
+# feature has one today.
+ALWAYS_ON_WITH_LIMITS = {"courses", "assignments"}
 
 # All known features
 ALL_FEATURES = [
     "ai", "analytics", "api", "assignments", "audit_logs", "boards", "collaboration",
-    "folders", "communities", "courses",
-    "members", "payments", "playgrounds", "podcasts", "roles", "scorm",
-    "sso", "usergroups", "versioning",
+    "folders", "communities", "courses", "live_sessions",
+    "lti", "members", "messaging", "paths", "payments", "playgrounds", "podcasts", "roles", "scorm",
+    "sso", "usergroups", "versioning", "scim", "required_training", "company_seats", "newsletter",
+    "crm", "crm_salesforce", "peer_review", "xapi",
 ]
 
 
@@ -72,14 +84,11 @@ def _fetch_purchased_extras(org_id: int) -> dict:
         r = get_redis_client()
         if r is None:
             return defaults
-        keys = [f"ai_credits_purchased:{org_id}", f"member_seats_purchased:{org_id}"]
-        values = r.mget(keys)
-        ai_val, member_val = values
-        member_int = int(member_val) if member_val else 0
+        ai_val = r.get(f"ai_credits_purchased:{org_id}")
         return {
             "ai": int(ai_val) if ai_val else 0,
-            "members": member_int,
-            "admin_seats": member_int,
+            "members": 0,
+            "admin_seats": 0,
         }
     except Exception:
         return defaults
@@ -99,12 +108,36 @@ def _get_purchased_extra(org_id: int, feature: str, _extras: dict | None = None)
         if feature == "ai":
             val = r.get(f"ai_credits_purchased:{org_id}")
             return int(val) if val else 0
-        if feature in ("members", "admin_seats"):
-            val = r.get(f"member_seats_purchased:{org_id}")
-            return int(val) if val else 0
     except Exception:
         pass
     return 0
+
+
+def _state(
+    enabled: bool,
+    available: bool,
+    limit: int,
+    required_plan: str | None,
+    disabled_by: str | None = None,
+    upgrade_plan: str | None = None,
+) -> dict:
+    return {
+        "enabled": enabled,
+        "available": available,
+        "limit": limit,
+        "required_plan": required_plan,
+        "disabled_by": disabled_by,
+        "upgrade_plan": upgrade_plan,
+    }
+
+
+def _toggle_off_reason(admin_toggle: dict, platform_applies: bool = True) -> str | None:
+    """Who turned an available feature off: the org itself, the platform, or nobody."""
+    if admin_toggle.get("org_disabled", False):
+        return "org"
+    if platform_applies and admin_toggle.get("disabled", False):
+        return "platform"
+    return None
 
 
 def resolve_feature(feature: str, config: dict, org_id: int = 0, _extras: dict | None = None) -> dict:
@@ -112,26 +145,30 @@ def resolve_feature(feature: str, config: dict, org_id: int = 0, _extras: dict |
     Resolve a single feature's state through all layers.
 
     Returns:
-        {"enabled": bool, "available": bool, "limit": int, "required_plan": str|None}
+        {"enabled", "available", "limit", "required_plan", "disabled_by", "upgrade_plan"}
 
     - "available" = the feature is part of the org's PLAN entitlement (what the
-      plan makes usable), independent of any admin toggle.
-    - "enabled" = whether it is actually ON, after the per-org admin toggle — but
-      a feature included in a PAID plan is always kept enabled (paying users can
-      never have their plan features toggled off).
+      plan makes usable), independent of any toggle.
+    - "enabled" = whether it is actually ON after the toggles.
+    - "disabled_by" = why an available feature is off: "org" (the org turned it
+      off in its Features settings) or "platform" (backoffice kill switch). None
+      when enabled or when it is simply not in the plan.
+    - "upgrade_plan" = the cheapest plan that includes the feature when it is not
+      available, so the UI can label it with the plan that actually unlocks it.
     - limit=0 means unlimited.
+
+    Two toggles live under admin_toggles[feature]:
+    - "org_disabled": the org's own choice. Always honored.
+    - "disabled": the backoffice staff member kill switch. It can never take away a feature a
+      PAID plan includes; it still governs free orgs and comp-granted extras.
     """
     mode = get_deployment_mode()
     required_plan = FEATURE_PLAN_REQUIREMENTS.get(feature)
 
-    # Always-on features without limits: enabled in all modes, unlimited, no admin toggle
-    if feature in ALWAYS_ON_FEATURES and feature not in ALWAYS_ON_WITH_LIMITS:
-        return {"enabled": True, "available": True, "limit": 0, "required_plan": required_plan}
-
     # Always-on features WITH plan limits: enabled in all modes, but limit comes from plan
     if feature in ALWAYS_ON_WITH_LIMITS:
         if mode in ("ee", "oss"):
-            return {"enabled": True, "available": True, "limit": 0, "required_plan": required_plan}
+            return _state(True, True, 0, required_plan)
         # SaaS: always enabled, but respect the plan limit + overrides + packs
         plan = _get_plan_from_config(config)
         plan_config = get_plan_feature_config(plan, feature)
@@ -143,25 +180,30 @@ def resolve_feature(feature: str, config: dict, org_id: int = 0, _extras: dict |
             effective_limit = 0
         else:
             effective_limit = plan_limit + extra_limit + purchased_extra
-        return {"enabled": True, "available": True, "limit": effective_limit, "required_plan": required_plan}
+        return _state(True, True, effective_limit, required_plan)
 
     admin_toggle = _get_admin_toggle(config, feature)
-    admin_disabled = admin_toggle.get("disabled", False)
 
-    # EE mode: everything available & unlimited (admin toggle may still turn off)
+    # EE mode: everything the license includes is available & unlimited
+    # (toggles may still turn it off). EE features left out of the license
+    # behave as in OSS mode.
     if mode == "ee":
-        return {"enabled": not admin_disabled, "available": True, "limit": 0, "required_plan": required_plan}
+        if feature in EE_ONLY_FEATURES and not is_ee_feature_licensed(feature):
+            return _state(False, False, 0, required_plan, upgrade_plan="enterprise")
+        off_by = _toggle_off_reason(admin_toggle)
+        return _state(off_by is None, True, 0, required_plan, off_by)
 
     # OSS mode: EE features unavailable, rest available & unlimited
     if mode == "oss":
-        if feature in EE_ONLY_FEATURES:
-            return {"enabled": False, "available": False, "limit": 0, "required_plan": required_plan}
-        return {"enabled": not admin_disabled, "available": True, "limit": 0, "required_plan": required_plan}
+        if feature in OSS_BLOCKED_FEATURES:
+            return _state(False, False, 0, required_plan, upgrade_plan="enterprise")
+        off_by = _toggle_off_reason(admin_toggle)
+        return _state(off_by is None, True, 0, required_plan, off_by)
 
     # SaaS mode: full resolution
     plan = _get_plan_from_config(config)
 
-    # Layer 1: Plan — what the org's plan makes AVAILABLE
+    # Layer 1: Plan (what the org's plan makes AVAILABLE)
     plan_config = get_plan_feature_config(plan, feature)
     plan_enabled = plan_config.get("enabled", False)
     plan_limit = plan_config.get("limit", 0)
@@ -171,9 +213,9 @@ def resolve_feature(feature: str, config: dict, org_id: int = 0, _extras: dict |
     force_enabled = overrides.get("force_enabled", False)
     extra_limit = overrides.get("extra_limit", 0)
 
-    # "available" = the org is entitled to this feature — the plan includes it,
+    # "available" = the org is entitled to this feature: the plan includes it,
     # or it was comp-granted via an override. This is kept SEPARATE from whether
-    # an admin has toggled it on/off for the org.
+    # it has been toggled off.
     available = plan_enabled or force_enabled
 
     # Layer 3: Purchased packs
@@ -185,22 +227,18 @@ def resolve_feature(feature: str, config: dict, org_id: int = 0, _extras: dict |
     else:
         effective_limit = plan_limit + extra_limit + purchased_extra
 
-    # Layer 5: Admin toggle. The superadmin can turn a feature off for an org —
-    # EXCEPT it can never take away a feature the org is PAYING for: anything
-    # included in a paid plan stays enabled regardless of the toggle. The toggle
-    # still governs free orgs and comp-granted extras.
-    plan_guaranteed = plan_enabled and is_paying_plan(plan)
-    if admin_disabled and not plan_guaranteed:
-        effective_enabled = False
-    else:
-        effective_enabled = available
+    if not available:
+        return _state(
+            False, False, effective_limit, required_plan,
+            upgrade_plan=get_upgrade_plan(plan, feature),
+        )
 
-    return {
-        "enabled": effective_enabled,
-        "available": available,
-        "limit": effective_limit,
-        "required_plan": required_plan,
-    }
+    # Layer 5: Toggles. The backoffice staff member kill switch never takes away a feature
+    # the org is PAYING for; the org's own choice always applies.
+    plan_guaranteed = plan_enabled and is_paying_plan(plan)
+    off_by = _toggle_off_reason(admin_toggle, platform_applies=not plan_guaranteed)
+
+    return _state(off_by is None, True, effective_limit, required_plan, off_by)
 
 
 def resolve_all_features(config: dict, org_id: int = 0) -> dict:

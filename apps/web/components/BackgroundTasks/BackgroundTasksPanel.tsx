@@ -1,5 +1,6 @@
 'use client'
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import {
   CaretDown,
   CheckCircle,
@@ -20,6 +21,7 @@ function StatusIcon({ status }: { status: BgTask['status'] }) {
 }
 
 function TaskRow({ task, onDismiss }: { task: BgTask; onDismiss: (_id: string) => void }) {
+  const { t } = useTranslation()
   const active = task.status === 'uploading' || task.status === 'processing'
   const body = (
     <div className="flex items-start gap-2.5 py-2 px-3">
@@ -66,7 +68,7 @@ function TaskRow({ task, onDismiss }: { task: BgTask; onDismiss: (_id: string) =
             onDismiss(task.id)
           }}
           className="shrink-0 text-gray-300 hover:text-gray-500"
-          aria-label="Dismiss"
+          aria-label={t('common.dismiss')}
         >
           <X size={14} />
         </button>
@@ -83,11 +85,12 @@ function TaskRow({ task, onDismiss }: { task: BgTask; onDismiss: (_id: string) =
 }
 
 /**
- * Global, persistent, expandable notification panel (top-right — sits above
+ * Global, persistent, expandable notification panel (top-right; sits above
  * page content, survives navigation and reloads). Generic: renders whatever
  * background tasks are registered via useBackgroundTasks().
  */
 export default function BackgroundTasksPanel() {
+  const { t: tr } = useTranslation()
   const { tasks, removeTask, clearFinished } = useBackgroundTasks()
   const [collapsed, setCollapsed] = useState(false)
 
@@ -98,13 +101,13 @@ export default function BackgroundTasksPanel() {
   ).length
 
   return (
-    <div className="fixed top-4 right-4 z-[9999] w-[320px] max-w-[calc(100vw-2rem)]">
+    <div className="fixed top-4 end-4 z-[9999] w-[320px] max-w-[calc(100vw-2rem)]">
       <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-xl">
         {/* Header */}
         <button
           type="button"
           onClick={() => setCollapsed((c) => !c)}
-          className="flex w-full items-center justify-between gap-2 bg-gray-50 px-3 py-2 text-left"
+          className="flex w-full items-center justify-between gap-2 bg-gray-50 px-3 py-2 text-start"
         >
           <span className="flex items-center gap-2 text-sm font-semibold text-gray-700">
             {activeCount > 0 ? (
@@ -112,7 +115,7 @@ export default function BackgroundTasksPanel() {
             ) : (
               <CheckCircle size={16} weight="fill" className="text-green-500" />
             )}
-            {activeCount > 0 ? `${activeCount} in progress` : 'Tasks'}
+            {activeCount > 0 ? tr('background_tasks.in_progress', { count: activeCount }) : tr('background_tasks.tasks')}
           </span>
           <span className="flex items-center gap-1">
             {activeCount === 0 && (
@@ -123,9 +126,9 @@ export default function BackgroundTasksPanel() {
                   e.stopPropagation()
                   clearFinished()
                 }}
-                className="mr-1 cursor-pointer text-[11px] font-medium text-gray-400 hover:text-gray-600"
+                className="me-1 cursor-pointer text-[11px] font-medium text-gray-400 hover:text-gray-600"
               >
-                Clear
+                {tr('background_tasks.clear')}
               </span>
             )}
             <CaretDown

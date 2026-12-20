@@ -2,11 +2,12 @@ from typing import Optional, Dict, Any, AsyncGenerator
 from uuid import uuid4
 from datetime import datetime, timezone
 import logging
-import redis
 import json
 
 from config.config import get_learnhouse_config
+from src.core.redis import get_redis_client
 from src.services.ai.llm import generate, generate_stream, model_for_tier
+from src.services.ai.llm.errors import log_ai_failure
 
 logger = logging.getLogger(__name__)
 
@@ -44,16 +45,12 @@ async def ask_ai(
 def get_chat_session_history(aichat_uuid: Optional[str] = None) -> Dict[str, Any]:
     """Get or create a new chat session history using Redis"""
     session_id = aichat_uuid if aichat_uuid else f"aichat_{uuid4()}"
-    
-    LH_CONFIG = get_learnhouse_config()
-    redis_conn_string = LH_CONFIG.redis_config.redis_connection_string
 
     message_history = []
-    
-    if redis_conn_string:
+
+    r = _get_redis()
+    if r is not None:
         try:
-            # Connect to Redis and get message history
-            r = redis.from_url(redis_conn_string, socket_connect_timeout=5, socket_timeout=5)
             history_data = r.get(f"chat_history:{session_id}")
             if history_data:
                 if isinstance(history_data, bytes):
@@ -74,17 +71,20 @@ def get_chat_session_history(aichat_uuid: Optional[str] = None) -> Dict[str, Any
         "aichat_uuid": session_id
     }
 
-def save_message_to_history(aichat_uuid: str, user_message: str, ai_response: str, user_id: Optional[int] = None, course_uuid: Optional[str] = None, sources: Optional[list] = None, mode: str = "course_only", org_id: Optional[int] = None):
-    """Save a message exchange to Redis history. Auto-creates session metadata on first message."""
-    LH_CONFIG = get_learnhouse_config()
-    redis_conn_string = LH_CONFIG.redis_config.redis_connection_string
+def save_message_to_history(aichat_uuid: str, user_message: str, ai_response: str, user_id: Optional[int] = None, course_uuid: Optional[str] = None, sources: Optional[list] = None, mode: str = "course_only", org_id: Optional[int] = None, listed: bool = True):
+    """Save a message exchange to Redis history. Auto-creates session metadata on first message.
 
-    if not redis_conn_string:
+    Pass ``user_id`` on every call: the metadata it creates is what binds the
+    session to its owner, and :func:`chat_session_belongs_to_user` refuses a
+    session that has history but no owner. ``listed=False`` records the owner
+    without adding the session to the user's chat sidebar (refine sessions for
+    quiz/scenario/assignment/editor generation).
+    """
+    r = _get_redis()
+    if r is None:
         return
 
     try:
-        r = redis.from_url(redis_conn_string, socket_connect_timeout=5, socket_timeout=5)
-
         # Get existing history
         history_key = f"chat_history:{aichat_uuid}"
         history_data = r.get(history_key)
@@ -120,7 +120,7 @@ def save_message_to_history(aichat_uuid: str, user_message: str, ai_response: st
             title = user_message[:50].strip()
             if len(user_message) > 50:
                 title += "..."
-            save_chat_session_meta(aichat_uuid, user_id, title, course_uuid, mode=mode, org_id=org_id)
+            save_chat_session_meta(aichat_uuid, user_id, title, course_uuid, mode=mode, org_id=org_id, listed=listed)
 
     except Exception as e:
         logger.error("Failed to save message to Redis: %s", e, exc_info=True)
@@ -130,15 +130,14 @@ CHAT_TTL = 2160000  # 25 days in seconds
 
 
 def _get_redis():
-    """Get a Redis connection."""
-    LH_CONFIG = get_learnhouse_config()
-    conn = LH_CONFIG.redis_config.redis_connection_string
-    if not conn:
-        return None
-    return redis.from_url(conn, socket_connect_timeout=5, socket_timeout=5)
+    """The shared Redis client, or None when Redis isn't configured.
+
+    Every chat turn reads and writes its history and metadata here; a client
+    built per call opened a new connection (and pool) each time."""
+    return get_redis_client()
 
 
-def save_chat_session_meta(aichat_uuid: str, user_id: int, title: str, course_uuid: Optional[str] = None, mode: str = "course_only", org_id: Optional[int] = None):
+def save_chat_session_meta(aichat_uuid: str, user_id: int, title: str, course_uuid: Optional[str] = None, mode: str = "course_only", org_id: Optional[int] = None, listed: bool = True):
     """Store session metadata and add to user's session index."""
     r = _get_redis()
     if not r:
@@ -156,52 +155,21 @@ def save_chat_session_meta(aichat_uuid: str, user_id: int, title: str, course_uu
             "mode": mode,
         }
         r.setex(f"chat_meta:{aichat_uuid}", CHAT_TTL, json.dumps(meta))
-        r.zadd(f"user_chats:{user_id}", {aichat_uuid: now.timestamp()})
-        r.expire(f"user_chats:{user_id}", CHAT_TTL)
+        if listed:
+            r.zadd(f"user_chats:{user_id}", {aichat_uuid: now.timestamp()})
+            r.expire(f"user_chats:{user_id}", CHAT_TTL)
     except Exception as e:
         logger.error("Failed to save chat session meta: %s", e, exc_info=True)
-
-
-def update_chat_session_meta(aichat_uuid: str, user_id: int, title: Optional[str] = None, favorite: Optional[bool] = None) -> Optional[dict]:
-    """Update title and/or favorite flag on a session. Returns updated meta or None."""
-    r = _get_redis()
-    if not r:
-        return None
-    try:
-        meta_key = f"chat_meta:{aichat_uuid}"
-        meta_data = r.get(meta_key)
-        if not meta_data:
-            return None
-        meta = json.loads(meta_data.decode("utf-8") if isinstance(meta_data, bytes) else meta_data)
-        if meta.get("user_id") != user_id:
-            return None
-
-        if title is not None:
-            meta["title"] = title
-        if favorite is not None:
-            meta["favorite"] = favorite
-
-        ttl = r.ttl(meta_key)
-        if ttl and ttl > 0:
-            r.setex(meta_key, ttl, json.dumps(meta))
-        else:
-            r.setex(meta_key, CHAT_TTL, json.dumps(meta))
-
-        return meta
-    except Exception as e:
-        logger.error("Failed to update chat session meta: %s", e, exc_info=True)
-        return None
 
 
 def chat_session_belongs_to_user(aichat_uuid: str, user_id: int) -> bool:
     """Return True if the chat session is owned by ``user_id``.
 
     Ownership is recorded in the ``chat_meta:<uuid>`` Redis key (see
-    :func:`save_chat_session_meta`). A session with no metadata (brand-new or
-    expired) is treated as ownable by the caller — the IDOR risk we guard
-    against is reusing *another* user's existing session, which always has a
-    populated ``user_id``. This mirrors the ownership check in
-    :func:`get_chat_messages` / :func:`delete_chat_session`.
+    :func:`save_chat_session_meta`). A uuid with neither metadata nor history
+    is unclaimed (brand-new or fully expired) and may be taken by the caller.
+    A uuid that has history but no metadata fails closed: its owner is
+    unknown, so nobody may read it through the model or append to it.
     """
     r = _get_redis()
     if not r:
@@ -209,128 +177,12 @@ def chat_session_belongs_to_user(aichat_uuid: str, user_id: int) -> bool:
     try:
         meta_data = r.get(f"chat_meta:{aichat_uuid}")
         if not meta_data:
-            return True
+            return not r.exists(f"chat_history:{aichat_uuid}")
         meta = json.loads(meta_data.decode("utf-8") if isinstance(meta_data, bytes) else meta_data)
         return meta.get("user_id") == user_id
     except Exception as e:
         logger.error("Failed to verify chat session ownership: %s", e, exc_info=True)
         return False
-
-
-def get_user_chat_sessions(user_id: int, org_id: Optional[int] = None) -> list[dict]:
-    """Return all chat sessions for a user, newest first. Optionally filter by org_id."""
-    r = _get_redis()
-    if not r:
-        return []
-    try:
-        # Get all session UUIDs from sorted set, newest first
-        members = r.zrevrange(f"user_chats:{user_id}", 0, -1)
-        if not members:
-            return []
-
-        # Decode all UUIDs upfront
-        uuid_strs = [
-            m.decode("utf-8") if isinstance(m, bytes) else m for m in members
-        ]
-
-        # Batch-fetch all metadata in a single MGET call (avoids N+1 round-trips)
-        meta_keys = [f"chat_meta:{u}" for u in uuid_strs]
-        meta_values = r.mget(meta_keys)
-
-        sessions = []
-        expired_uuids = []
-        for uuid_str, meta_data in zip(uuid_strs, meta_values):
-            if not meta_data:
-                expired_uuids.append(uuid_str)
-                continue
-            meta = json.loads(meta_data.decode("utf-8") if isinstance(meta_data, bytes) else meta_data)
-            # Filter by org_id if provided
-            if org_id is not None and meta.get("org_id") != org_id:
-                continue
-            sessions.append(meta)
-
-        # Clean up expired entries from the sorted set
-        if expired_uuids:
-            r.zrem(f"user_chats:{user_id}", *expired_uuids)
-
-        return sessions
-    except Exception as e:
-        logger.error("Failed to get user chat sessions: %s", e, exc_info=True)
-        return []
-
-
-def get_chat_messages(aichat_uuid: str, user_id: int) -> Optional[list[dict]]:
-    """Get messages for a chat session, validating ownership. Returns None if not owned."""
-    r = _get_redis()
-    if not r:
-        return None
-    try:
-        # Validate ownership
-        meta_data = r.get(f"chat_meta:{aichat_uuid}")
-        if not meta_data:
-            return None
-        meta = json.loads(meta_data.decode("utf-8") if isinstance(meta_data, bytes) else meta_data)
-        if meta.get("user_id") != user_id:
-            return None
-
-        # Get messages
-        history_data = r.get(f"chat_history:{aichat_uuid}")
-        if not history_data:
-            return []
-        return json.loads(history_data.decode("utf-8") if isinstance(history_data, bytes) else history_data)
-    except Exception as e:
-        logger.error("Failed to get chat messages: %s", e, exc_info=True)
-        return None
-
-
-def delete_chat_session(aichat_uuid: str, user_id: int) -> bool:
-    """Delete a chat session and its metadata. Returns True if deleted."""
-    r = _get_redis()
-    if not r:
-        return False
-    try:
-        # Validate ownership
-        meta_data = r.get(f"chat_meta:{aichat_uuid}")
-        if not meta_data:
-            return False
-        meta = json.loads(meta_data.decode("utf-8") if isinstance(meta_data, bytes) else meta_data)
-        if meta.get("user_id") != user_id:
-            return False
-
-        r.delete(f"chat_history:{aichat_uuid}", f"chat_meta:{aichat_uuid}")
-        r.zrem(f"user_chats:{user_id}", aichat_uuid)
-        return True
-    except Exception as e:
-        logger.error("Failed to delete chat session: %s", e, exc_info=True)
-        return False
-
-
-async def generate_chat_title(user_message: str, ai_response: str) -> str:
-    """Generate a short summarized title for a chat session using the fast model tier."""
-    try:
-        prompt = (
-            "Summarize this conversation into a very short title (max 6 words). "
-            "Output ONLY the title, nothing else. No quotes, no punctuation at the end.\n\n"
-            f"User: {user_message[:300]}\n"
-            f"Assistant: {ai_response[:300]}"
-        )
-        text = await generate(
-            model_name=model_for_tier("fast"),
-            user_prompt=prompt,
-            max_tokens=30,
-            temperature=0.3,
-        )
-        if text:
-            title = text.strip().strip('"\'').strip()
-            if title:
-                return title[:60]
-    except Exception as e:
-        logger.error("Failed to generate chat title: %s", e, exc_info=True)
-    # Fallback to truncated message
-    fallback = user_message[:50].strip()
-    if len(user_message) > 50:
-        fallback += "..."
-    return fallback
 
 
 async def ask_ai_stream(
@@ -353,7 +205,7 @@ async def ask_ai_stream(
         ):
             yield chunk
     except Exception as e:
-        logger.error("ask_ai_stream failed: %s", e, exc_info=True)
+        log_ai_failure(logger, e, "ask_ai_stream failed")
         raise
 
 

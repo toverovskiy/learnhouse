@@ -1,11 +1,11 @@
 'use client'
 import React from 'react'
-import { Send, Loader2, Paperclip, X, Image as ImageIcon, Link as LinkIcon, FileText, Video } from 'lucide-react'
-import Image from 'next/image'
+import { PaperPlaneRight, CircleNotch, Paperclip, X, Image as ImageIcon, Link as LinkIcon, FileText, VideoCamera } from '@phosphor-icons/react'
 import { cn } from '@/lib/utils'
 import { useTranslation } from 'react-i18next'
 import type { CoursePlanningMessage, Attachment } from '@services/ai/courseplanning'
-import lrnaiIcon from 'public/lrnai_icon.png'
+import { AIMark, AIThinking } from '@components/Objects/AI/AIBrand'
+import { safeImageSrc } from '@services/security/url'
 
 interface AICourseChatProps {
   messages: CoursePlanningMessage[]
@@ -18,12 +18,12 @@ interface AICourseChatProps {
 }
 
 const SUGGESTION_CHIPS = [
-  { label: 'Web Development', prompt: 'Create a comprehensive web development course covering HTML, CSS, and JavaScript from basics to advanced topics' },
-  { label: 'Data Science', prompt: 'Create a data science course covering Python, statistics, machine learning, and data visualization' },
-  { label: 'Marketing', prompt: 'Create a digital marketing course covering SEO, social media marketing, content strategy, and analytics' },
-  { label: 'Language', prompt: 'Create a language learning course with vocabulary, grammar, conversation practice, and cultural insights' },
-  { label: 'Business', prompt: 'Create a business fundamentals course covering entrepreneurship, finance, marketing, and management' },
-  { label: 'Design', prompt: 'Create a UI/UX design course covering design principles, Figma, user research, and prototyping' },
+  { labelKey: 'courses.create.ai.chip_web_development', prompt: 'Create a comprehensive web development course covering HTML, CSS, and JavaScript from basics to advanced topics' },
+  { labelKey: 'courses.create.ai.chip_data_science', prompt: 'Create a data science course covering Python, statistics, machine learning, and data visualization' },
+  { labelKey: 'courses.create.ai.chip_marketing', prompt: 'Create a digital marketing course covering SEO, social media marketing, content strategy, and analytics' },
+  { labelKey: 'courses.create.ai.chip_language', prompt: 'Create a language learning course with vocabulary, grammar, conversation practice, and cultural insights' },
+  { labelKey: 'courses.create.ai.chip_business', prompt: 'Create a business fundamentals course covering entrepreneurship, finance, marketing, and management' },
+  { labelKey: 'courses.create.ai.chip_design', prompt: 'Create a UI/UX design course covering design principles, Figma, user research, and prototyping' },
 ]
 
 function AICourseChat({
@@ -129,7 +129,7 @@ function AICourseChat({
 
   const handleYoutubeAdd = () => {
     if (!youtubeUrl.trim()) return
-    const youtubeRegex = /(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i
+    const youtubeRegex = /(?:youtube\.com\/(?:[^/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?/\s]{11})/i
     const match = youtubeUrl.match(youtubeRegex)
 
     if (match && match[1]) {
@@ -167,12 +167,7 @@ function AICourseChat({
         {messages.length === 0 && !isLoading && (
           <div className="space-y-4 pt-8">
             <div className="flex justify-center">
-              <Image
-                className="outline outline-1 outline-neutral-200/20 rounded-lg"
-                width={28}
-                src={lrnaiIcon}
-                alt="AI"
-              />
+              <AIMark size={36} />
             </div>
             <p className="text-sm text-white/50 text-center">
               {t('courses.create.ai.chat_description')}
@@ -180,11 +175,11 @@ function AICourseChat({
             <div className="flex flex-wrap gap-2 justify-center">
               {SUGGESTION_CHIPS.map((chip) => (
                 <button
-                  key={chip.label}
+                  key={chip.labelKey}
                   onClick={() => handleSuggestionClick(chip.prompt)}
                   className="px-4 py-1.5 text-xs font-semibold bg-white/5 text-white/40 rounded-xl hover:text-white/60 hover:bg-white/10 transition-all outline outline-1 outline-neutral-100/10 hover:outline-neutral-200/40 delay-75 ease-linear"
                 >
-                  {chip.label}
+                  {t(chip.labelKey)}
                 </button>
               ))}
             </div>
@@ -201,8 +196,8 @@ function AICourseChat({
               className={cn(
                 "max-w-[85%] rounded-2xl px-4 py-2.5 text-sm",
                 message.role === 'user'
-                  ? "bg-purple-600/80 text-white rounded-br-md"
-                  : "bg-white/5 text-white/80 rounded-bl-md ring-1 ring-inset ring-white/10"
+                  ? "bg-purple-600/80 text-white rounded-ee-md"
+                  : "bg-white/5 text-white/80 rounded-es-md ring-1 ring-inset ring-white/10"
               )}
             >
               {message.role === 'user' ? (
@@ -224,9 +219,9 @@ function AICourseChat({
         {/* Loading indicator */}
         {isLoading && (
           <div className="flex justify-start">
-            <div className="bg-white/5 rounded-2xl rounded-bl-md px-4 py-3 ring-1 ring-inset ring-white/10 max-w-[85%]">
+            <div className="bg-white/5 rounded-2xl rounded-es-md px-4 py-3 ring-1 ring-inset ring-white/10 max-w-[85%]">
               <div className="flex items-center gap-3">
-                <Loader2 className="w-5 h-5 animate-spin text-purple-400" />
+                <AIThinking tone="dark" showLabel={false} />
                 <div className="flex flex-col gap-1">
                   <span className="text-sm text-white/70 font-medium">
                     {currentHasVideo && loadingDuration < 10
@@ -287,9 +282,9 @@ function AICourseChat({
                     key={attachment.id}
                     className="relative group flex items-center gap-2 px-2.5 py-2 bg-white/5 rounded-lg ring-1 ring-inset ring-white/10 hover:ring-white/20 transition-all"
                   >
-                    {attachment.preview ? (
+                    {safeImageSrc(attachment.preview) ? (
                       <div className="w-10 h-10 rounded-md overflow-hidden bg-black/20 ring-1 ring-inset ring-white/10">
-                        <img src={attachment.preview} alt={attachment.name} className="w-full h-full object-cover" />
+                        <img src={safeImageSrc(attachment.preview)} alt={attachment.name} className="w-full h-full object-cover" />
                       </div>
                     ) : (
                       <div className="w-10 h-10 rounded-md bg-white/5 flex items-center justify-center text-white/40 ring-1 ring-inset ring-white/10">
@@ -300,14 +295,14 @@ function AICourseChat({
                       <span className="text-xs text-white/70 font-medium max-w-[100px] truncate">{attachment.name}</span>
                       {attachment.type === 'youtube' && (
                         <span className="text-[10px] text-red-400/70 flex items-center gap-1">
-                          <Video className="w-3 h-3" /> YouTube
+                          <VideoCamera className="w-3 h-3" /> YouTube
                         </span>
                       )}
                     </div>
                     <button
                       type="button"
                       onClick={() => removeAttachment(attachment.id)}
-                      className="p-1 rounded-full bg-white/10 hover:bg-red-500/30 text-white/60 hover:text-red-300 transition-colors ml-1"
+                      className="p-1 rounded-full bg-white/10 hover:bg-red-500/30 text-white/60 hover:text-red-300 transition-colors ms-1"
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -345,7 +340,7 @@ function AICourseChat({
               />
 
               {/* Bottom toolbar */}
-              <div className="absolute bottom-0 left-0 right-0 flex items-center justify-between p-3 border-t border-white/5">
+              <div className="absolute bottom-0 start-0 end-0 flex items-center justify-between p-3 border-t border-white/5">
                 {/* Attachment button with menu */}
                 <div className="relative" ref={attachMenuRef}>
                   <button
@@ -365,14 +360,14 @@ function AICourseChat({
 
                   {/* Attachment menu */}
                   {showAttachMenu && (
-                    <div className="absolute bottom-full left-0 mb-2 w-52 bg-gray-900 rounded-xl ring-1 ring-white/10 shadow-2xl overflow-hidden z-50">
+                    <div className="absolute bottom-full start-0 mb-2 w-52 bg-gray-900 rounded-xl ring-1 ring-white/10 shadow-2xl overflow-hidden z-50">
                       {showYoutubeInput ? (
                         <div className="p-3 space-y-2">
                           <input
                             type="text"
                             value={youtubeUrl}
                             onChange={(e) => setYoutubeUrl(e.target.value)}
-                            placeholder="Paste YouTube URL..."
+                            placeholder={t('courses.create.ai.paste_youtube_url')}
                             className="w-full px-3 py-2.5 text-sm bg-white/5 rounded-lg text-white placeholder:text-white/30 ring-1 ring-inset ring-white/10 focus:outline-none focus:ring-purple-500/30"
                             autoFocus
                             onKeyDown={(e) => {
@@ -411,7 +406,7 @@ function AICourseChat({
                             <div className="w-8 h-8 rounded-lg bg-blue-500/10 flex items-center justify-center">
                               <ImageIcon className="w-4 h-4 text-blue-400" />
                             </div>
-                            <div className="text-left">
+                            <div className="text-start">
                               <span className="block font-medium">{t('courses.create.ai.attach_image') || 'Photo'}</span>
                               <span className="block text-xs text-white/40">PNG, JPG, GIF</span>
                             </div>
@@ -422,11 +417,11 @@ function AICourseChat({
                             className="w-full flex items-center gap-3 px-4 py-3 text-sm text-white/70 hover:bg-white/5 transition-colors"
                           >
                             <div className="w-8 h-8 rounded-lg bg-red-500/10 flex items-center justify-center">
-                              <Video className="w-4 h-4 text-red-400" />
+                              <VideoCamera className="w-4 h-4 text-red-400" />
                             </div>
-                            <div className="text-left">
+                            <div className="text-start">
                               <span className="block font-medium">{t('courses.create.ai.attach_youtube') || 'YouTube Video'}</span>
-                              <span className="block text-xs text-white/40">AI will analyze the video</span>
+                              <span className="block text-xs text-white/40">{t('courses.create.ai.analyze_video_hint')}</span>
                             </div>
                           </button>
                           <button
@@ -442,7 +437,7 @@ function AICourseChat({
                             <div className="w-8 h-8 rounded-lg bg-yellow-500/10 flex items-center justify-center">
                               <FileText className="w-4 h-4 text-yellow-400" />
                             </div>
-                            <div className="text-left">
+                            <div className="text-start">
                               <span className="block font-medium">{t('courses.create.ai.attach_file') || 'Document'}</span>
                               <span className="block text-xs text-white/40">PDF, DOC, TXT</span>
                             </div>
@@ -467,12 +462,12 @@ function AICourseChat({
                 >
                   {isLoading ? (
                     <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <CircleNotch className="w-4 h-4 animate-spin" />
                       <span>{t('courses.create.ai.generating_short') || 'Generating...'}</span>
                     </>
                   ) : (
                     <>
-                      <Send className="w-4 h-4" />
+                      <PaperPlaneRight className="w-4 h-4" />
                       <span>{t('courses.create.ai.send') || 'Send'}</span>
                     </>
                   )}

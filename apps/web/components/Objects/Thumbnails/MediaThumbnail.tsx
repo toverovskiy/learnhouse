@@ -25,13 +25,13 @@ type PropsType = {
   onChanged?: () => void
 }
 
-function iconForMedia(media: any) {
-  if (media.media_type === 'EMBED') return LinkIcon
+function MediaTypeIcon({ media, className }: { media: any; className?: string }) {
+  if (media.media_type === 'EMBED') return <LinkIcon className={className} />
   const fmt = (media.file_format || media.file_mime || '').toLowerCase()
-  if (fmt.includes('video') || /mp4|mov|webm|avi|mkv/.test(fmt)) return Video
-  if (fmt.includes('image') || /png|jpg|jpeg|gif|webp|svg/.test(fmt)) return ImageIcon
-  if (fmt.includes('audio') || /mp3|wav|ogg|m4a|flac/.test(fmt)) return Music
-  return FileText
+  if (fmt.includes('video') || /mp4|mov|webm|avi|mkv/.test(fmt)) return <Video className={className} />
+  if (fmt.includes('image') || /png|jpg|jpeg|gif|webp|svg/.test(fmt)) return <ImageIcon className={className} />
+  if (fmt.includes('audio') || /mp3|wav|ogg|m4a|flac/.test(fmt)) return <Music className={className} />
+  return <FileText className={className} />
 }
 
 function MediaThumbnail({ media, orgslug, org_id, isDashboard = false, onChanged }: PropsType) {
@@ -42,8 +42,6 @@ function MediaThumbnail({ media, orgslug, org_id, isDashboard = false, onChanged
 
   const [isMenuOpen, setIsMenuOpen] = React.useState(false)
   const [accessOpen, setAccessOpen] = React.useState(false)
-
-  const Icon = iconForMedia(media)
 
   const fileLink =
     media.media_type === 'EMBED'
@@ -74,10 +72,10 @@ function MediaThumbnail({ media, orgslug, org_id, isDashboard = false, onChanged
           checkMethod="roles"
           orgId={org_id ?? org?.id}
         >
-          <div className={`absolute top-2 right-2 z-20 transition-opacity ${isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
+          <div className={`absolute top-2 end-2 z-20 transition-opacity ${isMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
             <DropdownMenu open={isMenuOpen} onOpenChange={setIsMenuOpen}>
               <DropdownMenuTrigger asChild>
-                <button aria-label="Media actions" className="p-1.5 bg-white/90 backdrop-blur-sm rounded-full hover:bg-white transition-all shadow-md">
+                <button aria-label={t('media.actions')} className="p-1.5 bg-white/90 backdrop-blur-sm rounded-full hover:bg-white transition-all shadow-md">
                   <MoreVertical size={18} className="text-gray-700" />
                 </button>
               </DropdownMenuTrigger>
@@ -85,9 +83,9 @@ function MediaThumbnail({ media, orgslug, org_id, isDashboard = false, onChanged
                 <DropdownMenuItem asChild>
                   <button
                     onClick={() => setAccessOpen(true)}
-                    className="w-full text-left flex items-center px-2 py-1.5 text-sm text-gray-700 hover:bg-gray-50 rounded-md transition-colors"
+                    className="w-full text-start flex items-center px-2 py-1.5 text-sm text-gray-700 hover:bg-gray-50 rounded-md transition-colors"
                   >
-                    <Lock className="mr-2 h-4 w-4" /> {t('library.manage_access')}
+                    <Lock className="me-2 h-4 w-4" /> {t('library.manage_access')}
                   </button>
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>
@@ -96,8 +94,8 @@ function MediaThumbnail({ media, orgslug, org_id, isDashboard = false, onChanged
                     confirmationMessage={t('media.delete_media_confirm')}
                     dialogTitle={t('media.delete_media_title', { name: media.name })}
                     dialogTrigger={
-                      <button className="w-full text-left flex items-center px-2 py-1.5 text-sm text-red-600 hover:bg-red-50 rounded-md transition-colors">
-                        <Trash2 className="mr-2 h-4 w-4" /> {t('media.delete_media')}
+                      <button className="w-full text-start flex items-center px-2 py-1.5 text-sm text-red-600 hover:bg-red-50 rounded-md transition-colors">
+                        <Trash2 className="me-2 h-4 w-4" /> {t('media.delete_media')}
                       </button>
                     }
                     functionToExecute={handleDelete}
@@ -118,7 +116,7 @@ function MediaThumbnail({ media, orgslug, org_id, isDashboard = false, onChanged
       >
         <div className="flex items-center gap-3">
           <div className="w-11 h-11 rounded-xl bg-gray-100 text-gray-500 flex items-center justify-center flex-shrink-0">
-            <Icon className="w-5 h-5" />
+            <MediaTypeIcon media={media} className="w-5 h-5" />
           </div>
           <div className="min-w-0 flex-1">
             <h3 className="text-base font-bold text-gray-900 leading-tight truncate">{media.name}</h3>

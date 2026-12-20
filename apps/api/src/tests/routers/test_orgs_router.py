@@ -285,6 +285,19 @@ class TestOrgUserEndpoints:
         assert response.status_code == 200
         assert response.json()["detail"] == "updated"
 
+    async def test_enroll_org_member(self, client, admin_user):
+        with patch(
+            "src.routers.orgs.orgs.enroll_org_member",
+            new_callable=AsyncMock,
+            return_value={"user_id": 2, "course_uuid": "course_test", "enrolled": True},
+        ) as enroll:
+            response = await client.post("/api/v1/orgs/1/users/2/enrollments/course_test")
+
+        assert response.status_code == 200
+        assert response.json() == {"user_id": 2, "course_uuid": "course_test", "enrolled": True}
+        args = enroll.call_args.args
+        assert args[:4] == (1, 2, "course_test", admin_user)
+
     async def test_remove_batch_users_from_org(self, client):
         with patch(
             "src.routers.orgs.orgs.remove_batch_users_from_org",
@@ -369,6 +382,7 @@ class TestOrgConfigEndpoints:
             ("/api/v1/orgs/1/config/podcasts", "update_org_podcasts_config", {"podcasts_enabled": "true"}),
             ("/api/v1/orgs/1/config/boards", "update_org_boards_config", {"boards_enabled": "true"}),
             ("/api/v1/orgs/1/config/playgrounds", "update_org_playgrounds_config", {"playgrounds_enabled": "true"}),
+            ("/api/v1/orgs/1/config/features/boards", "update_org_feature_toggle", {"enabled": "false"}),
             ("/api/v1/orgs/1/config/color", "update_org_color_config", {"color": "#fff"}),
             ("/api/v1/orgs/1/config/font", "update_org_font_config", {"font": "Geist"}),
             ("/api/v1/orgs/1/config/footer_text", "update_org_footer_text_config", {"footer_text": "Footer"}),
@@ -458,6 +472,7 @@ class TestUploadAndListingEndpoints:
         [
             ("/api/v1/orgs/1/logo", "update_org_logo", "logo_file", "logo.png"),
             ("/api/v1/orgs/1/favicon", "update_org_favicon", "favicon_file", "favicon.png"),
+            ("/api/v1/orgs/1/square_logo", "update_org_square_logo", "square_logo_file", "square.png"),
             ("/api/v1/orgs/1/thumbnail", "update_org_thumbnail", "thumbnail_file", "thumb.png"),
             ("/api/v1/orgs/1/preview", "update_org_preview", "preview_file", "preview.png"),
             ("/api/v1/orgs/1/auth_background", "upload_org_auth_background_service", "background_file", "background.png"),
@@ -519,3 +534,23 @@ class TestUploadAndListingEndpoints:
 
         assert response.status_code == 200
         assert response.json()["usage"] == {}
+
+    async def test_get_org_active_users(self, client):
+        summary = {
+            "org_id": 1, "plan": "pro", "year": 2026, "month": 7,
+            "active_users": 214, "plan_limit": 200,
+            "overage_units": 14, "overage_usd": 14,
+        }
+        with patch(
+            "src.security.org_auth.require_org_membership",
+            new_callable=AsyncMock,
+            return_value=None,
+        ), patch(
+            "src.security.features_utils.active_users.get_active_user_summary",
+            new_callable=AsyncMock,
+            return_value=summary,
+        ):
+            response = await client.get("/api/v1/orgs/1/active-users?year=2026&month=7")
+
+        assert response.status_code == 200
+        assert response.json()["active_users"] == 214

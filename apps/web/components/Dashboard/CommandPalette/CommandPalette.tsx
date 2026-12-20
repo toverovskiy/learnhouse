@@ -7,13 +7,18 @@ import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
   BookOpen,
   User as UserIcon,
-  ChatsCircle,
   ChatCircle,
-  Cube,
+  Lightning,
   Microphone,
+  Garage,
+  GlobeStand,
+  Moon,
+  Sun,
 } from '@phosphor-icons/react'
+import { useAtlasMini } from '@ee/components/Atlas/AtlasMiniContext'
 
 import { useCommandPalette } from './CommandPaletteContext'
+import { useColorScheme } from '@components/Contexts/ColorSchemeContext'
 import { dashboardPages } from '@/lib/dashboard-search/registry'
 import type { SearchMeta } from '@/lib/dashboard-search/types'
 import {
@@ -25,13 +30,15 @@ import { useOrgMembership } from '@components/Contexts/OrgContext'
 import { isFeatureAvailable } from '@services/plans/plans'
 import { normalizeForSearch } from '@/lib/search/normalize'
 import { useLHAnalytics, AnalyticsEvent } from '@services/analytics'
+import { usePlan } from '@components/Hooks/usePlan'
+import { isWhiteLabelPlan } from '@components/Hooks/useLearnHouseBranding'
 
 const CONTENT_TYPE_ICON: Record<ContentResultType, SearchMeta['icon']> = {
   course: BookOpen,
   user: UserIcon,
-  community: ChatsCircle,
+  community: Garage,
   discussion: ChatCircle,
-  playground: Cube,
+  playground: Lightning,
   podcast: Microphone,
 }
 
@@ -59,6 +66,7 @@ function usePagesFiltered(): SearchMeta[] {
   return useMemo(
     () =>
       dashboardPages.filter((p) => {
+        if (p.available && !p.available()) return false
         if (!p.featureKey) return true
         const rf = resolvedFeatures?.[p.featureKey]
         if (rf) return rf.enabled
@@ -84,6 +92,12 @@ function groupContentResults(results: ContentResult[]): Record<ContentResultType
 export default function CommandPalette() {
   const { t } = useTranslation()
   const { open, setOpen } = useCommandPalette()
+  const { colorScheme, toggleColorScheme } = useColorScheme()
+  const plan = usePlan()
+  const isWhiteLabel = isWhiteLabelPlan(plan)
+  // Atlas (EE, every plan): "Ask Atlas" turns what was typed into a question.
+  const atlas = useAtlasMini()
+  const canAskAtlas = atlas.available
   const router = useRouter()
   const { track } = useLHAnalytics('dashboard')
   const [query, setQuery] = useState('')
@@ -186,7 +200,7 @@ export default function CommandPalette() {
         />
         <DialogPrimitive.Content
           aria-label={t('dashboard.search.placeholder')}
-          className="fixed left-1/2 top-[10%] flex w-[94vw] max-w-[760px] -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-black/85 shadow-[0_30px_80px_-20px_rgba(0,0,0,0.7)] backdrop-blur-2xl backdrop-saturate-150 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0 data-[state=open]:zoom-in-95 data-[state=closed]:zoom-out-95 data-[state=open]:slide-in-from-top-2 data-[state=closed]:slide-out-to-top-2 data-[state=open]:duration-150 data-[state=closed]:duration-100 ease-out"
+          className="fixed left-1/2 top-[calc(12px+env(safe-area-inset-top))] sm:top-[10%] flex w-[94vw] max-w-[760px] -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-black/95 sm:bg-black/85 shadow-[0_30px_80px_-20px_rgba(0,0,0,0.7)] backdrop-blur-2xl backdrop-saturate-150 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0 data-[state=open]:zoom-in-95 data-[state=closed]:zoom-out-95 data-[state=open]:slide-in-from-top-2 data-[state=closed]:slide-out-to-top-2 data-[state=open]:duration-150 data-[state=closed]:duration-100 ease-out"
           style={{ zIndex: 'var(--z-modal)' as any }}
           onOpenAutoFocus={(e) => {
             e.preventDefault()
@@ -250,13 +264,15 @@ export default function CommandPalette() {
                   className="w-full bg-transparent text-[18px] sm:text-[22px] font-medium leading-tight tracking-tight text-white outline-none placeholder:font-medium placeholder:text-white/35"
                 />
               </div>
-              <img
-                src="/lrn-dash.svg"
-                alt=""
-                aria-hidden="true"
-                draggable={false}
-                className="h-8 w-8 sm:h-9 sm:w-9 shrink-0 select-none opacity-90"
-              />
+              {!isWhiteLabel && (
+                <img
+                  src="/lrn-dash.svg"
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  className="h-8 w-8 sm:h-9 sm:w-9 shrink-0 select-none opacity-90"
+                />
+              )}
             </div>
 
             {/* Divider */}
@@ -286,15 +302,64 @@ export default function CommandPalette() {
                   </Command.Group>
                 )
               })}
+
+              {/* Appearance: flip Light / Dark from the keyboard. */}
+              <Command.Group heading={t('common.appearance')}>
+                <Command.Item
+                  value={`${colorScheme === 'dark' ? t('common.switch_to_light') : t('common.switch_to_dark')} ${t('common.theme')} ${t('common.theme_light')} ${t('common.theme_dark')} theme dark light`}
+                  onSelect={() => {
+                    track(AnalyticsEvent.CommandPaletteResultSelected, { result_type: 'action', result_index: 0 })
+                    toggleColorScheme()
+                    setOpen(false)
+                  }}
+                  data-testid="palette-theme-toggle"
+                  className="group/item flex cursor-pointer items-center gap-3.5 rounded-lg px-3 py-2.5 text-white/70 transition-colors aria-selected:bg-white/[0.06] aria-selected:text-white"
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white/[0.04] text-white/60 group-aria-selected/item:bg-white/[0.08] group-aria-selected/item:text-white">
+                    {colorScheme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+                  </span>
+                  <span className="truncate text-[14px] font-medium text-white/90 group-aria-selected/item:text-white">
+                    {colorScheme === 'dark' ? t('common.switch_to_light') : t('common.switch_to_dark')}
+                  </span>
+                </Command.Item>
+              </Command.Group>
+
+              {canAskAtlas && query.trim().length > 1 && (
+                <Command.Group heading={t('dashboard.atlas.title')} forceMount>
+                  <Command.Item
+                    forceMount
+                    value={`atlas-ask ${query}`}
+                    onSelect={() => {
+                      track(AnalyticsEvent.CommandPaletteResultSelected, { result_type: 'atlas', result_index: 0 })
+                      setOpen(false)
+                      atlas.ask(query.trim())
+                    }}
+                    className="group/item flex cursor-pointer items-center gap-3.5 rounded-lg px-3 py-2.5 text-white/70 transition-colors aria-selected:bg-white/[0.06] aria-selected:text-white"
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-violet-500/80 to-indigo-500/80 text-white">
+                      <GlobeStand size={15} weight="duotone" />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col leading-snug">
+                      <span className="truncate text-[14px] font-medium text-white/90 group-aria-selected/item:text-white">
+                        {t('dashboard.atlas2.ask.palette', { defaultValue: 'Ask Atlas: “{{query}}”', query: query.trim() })}
+                      </span>
+                      <span className="truncate text-[12.5px] text-white/40">
+                        {t('dashboard.atlas2.ask.palette_hint', { defaultValue: 'Get an answer or let Atlas do it' })}
+                      </span>
+                    </span>
+                    <span className="hidden text-white/40 group-aria-selected/item:inline">↵</span>
+                  </Command.Item>
+                </Command.Group>
+              )}
             </Command.List>
 
             {/* Footer */}
-            <div className="flex items-center gap-3 sm:gap-5 border-t border-white/[0.06] bg-black/20 px-4 sm:px-7 py-3 text-[12px] text-white/40">
-              <FooterHint label="Navigate" keys={['↑', '↓']} />
-              <FooterHint label="Open" keys={['↵']} />
+            <div className="hidden [@media(hover:hover)]:flex items-center gap-3 sm:gap-5 border-t border-white/[0.06] bg-black/20 px-4 sm:px-7 py-3 text-[12px] text-white/40">
+              <FooterHint label={t('search.palette.keys.navigate')} keys={['↑', '↓']} />
+              <FooterHint label={t('search.palette.keys.open')} keys={['↵']} />
               <span className="hidden sm:contents">
-                <FooterHint label="New tab" keys={['⌘', '↵']} />
-                <FooterHint label="Close" keys={['esc']} />
+                <FooterHint label={t('search.palette.keys.new_tab')} keys={['⌘', '↵']} />
+                <FooterHint label={t('search.palette.keys.close')} keys={['esc']} />
               </span>
             </div>
           </Command>

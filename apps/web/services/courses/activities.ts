@@ -1,4 +1,5 @@
 import { getAPIUrl } from '@services/config/config'
+import i18n from '@/lib/i18n'
 import {
   RequestBodyFormWithAuthHeader,
   RequestBodyWithAuthHeader,
@@ -24,7 +25,7 @@ export async function createActivity(
 }
 
 /**
- * Upload a hosted-video activity with real upload progress (XHR — fetch can't
+ * Upload a hosted-video activity with real upload progress (XHR, since fetch can't
  * report upload progress). Resolves with the created activity JSON. Used by the
  * background-upload flow so the modal can close immediately.
  */
@@ -123,13 +124,13 @@ export async function createFileActivity(
   )
   if (!result.ok) {
     // A too-large body is rejected by the reverse proxy (nginx) with a 413
-    // and an HTML error page — not JSON — so surface a clear error instead of
+    // and an HTML error page (not JSON), so surface a clear error instead of
     // letting `result.json()` blow up with "Unexpected token '<'".
     if (result.status === 413) {
-      throw new Error('The file is too large to upload.')
+      throw new Error(i18n.t('dashboard.courses.structure.activity.toasts.file_too_large'))
     }
     const detail = await result.json().catch(() => null)
-    throw new Error(detail?.detail || `Upload failed (HTTP ${result.status})`)
+    throw new Error(detail?.detail || i18n.t('dashboard.courses.structure.activity.toasts.upload_failed_http', { status: result.status }))
   }
   const res = await result.json()
   return res
@@ -205,13 +206,27 @@ export async function deleteActivity(activity_uuid: any, access_token: string) {
   return res
 }
 
+/**
+ * An activity id that can't name a real activity: empty, or a stringified
+ * missing value ("null", "undefined") from a link built before data loaded.
+ */
+export function isMissingActivityId(activity_uuid: unknown): boolean {
+  if (activity_uuid === null || activity_uuid === undefined) return true
+  const id = String(activity_uuid).replace(/^activity_/, '').trim()
+  return id === '' || id === 'null' || id === 'undefined'
+}
+
 export async function getActivityWithAuthHeader(
   activity_uuid: any,
   next: any,
-  access_token: string | null | undefined
+  access_token: string | null | undefined,
+  // Learner content language list (`fr,en`): localized name/content when published.
+  lang?: string
 ) {
+  // Don't ask the API for /activities/activity_null.
+  if (isMissingActivityId(activity_uuid)) return null
   const result = await fetch(
-    `${getAPIUrl()}activities/activity_${activity_uuid}`,
+    `${getAPIUrl()}activities/activity_${activity_uuid}${lang ? `?lang=${encodeURIComponent(lang)}` : ''}`,
     RequestBodyWithAuthHeader('GET', null, next, access_token || undefined)
   )
   const res = await result.json()
@@ -287,6 +302,26 @@ export async function updateHostedVideoActivity(
   return getResponseMetadata(result)
 }
 
+/** Upload an image as a video activity's thumbnail (any kind of video). */
+export async function setVideoThumbnail(activityUuid: string, file: File, access_token: string) {
+  const formData = new FormData()
+  formData.append('thumbnail', file)
+  const result = await fetch(
+    `${getAPIUrl()}activities/video/${activityUuid}/thumbnail`,
+    RequestBodyFormWithAuthHeader('PUT', formData, null, access_token)
+  )
+  return getResponseMetadata(result)
+}
+
+/** Drop a video activity's thumbnail; players go back to their default image. */
+export async function removeVideoThumbnail(activityUuid: string, access_token: string) {
+  const result = await fetch(
+    `${getAPIUrl()}activities/video/${activityUuid}/thumbnail`,
+    RequestBodyWithAuthHeader('DELETE', null, null, access_token)
+  )
+  return getResponseMetadata(result)
+}
+
 export interface CaptionsConfigPayload {
   enabled: boolean
   source_language: string
@@ -306,12 +341,40 @@ export async function updateVideoCaptions(
   return getResponseMetadata(result)
 }
 
+export interface VideoChapterPayload {
+  start: number
+  title: string
+}
+
+/** Generate chapters from the video's ready captions (runs in the background). */
+export async function generateVideoChapters(activityUuid: string, access_token: string) {
+  const result = await fetch(
+    `${getAPIUrl()}activities/video/${activityUuid}/chapters`,
+    RequestBodyWithAuthHeader('POST', {}, null, access_token)
+  )
+  return getResponseMetadata(result)
+}
+
+/** Replace the video's chapters with an edited list (empty clears them). */
+export async function saveVideoChapters(
+  activityUuid: string,
+  items: VideoChapterPayload[],
+  access_token: string,
+) {
+  const result = await fetch(
+    `${getAPIUrl()}activities/video/${activityUuid}/chapters`,
+    RequestBodyWithAuthHeader('PUT', { items }, null, access_token)
+  )
+  return getResponseMetadata(result)
+}
+
 export async function updateExternalVideoActivity(
   activityUuid: string,
   youtubeUrl: string,
   videoDetails: { startTime: number; endTime: number | null; autoplay: boolean; muted: boolean },
   access_token: string,
   name?: string,
+  type?: string,
 ) {
   const result = await fetch(
     `${getAPIUrl()}activities/external_video/${activityUuid}`,
@@ -320,6 +383,7 @@ export async function updateExternalVideoActivity(
       {
         name,
         uri: youtubeUrl,
+        ...(type ? { type } : {}),
         startTime: videoDetails.startTime,
         endTime: videoDetails.endTime,
         autoplay: videoDetails.autoplay,

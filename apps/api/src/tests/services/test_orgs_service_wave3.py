@@ -39,6 +39,7 @@ from src.services.orgs.orgs import (
     update_org_communities_config,
     update_org_courses_config,
     update_org_favicon,
+    update_org_square_logo,
     update_org_footer_text_config,
     update_org_font_config,
     update_org_landing,
@@ -171,6 +172,63 @@ class TestOrgCreationAndListingWave3:
         assert stored.config["plan"] == "enterprise"
         assert stored.config["customization"]["landing"]["hero"] == "updated"
         mock_invalidate.assert_called_once_with(admin_user.id)
+
+    @pytest.mark.asyncio
+    @patch("src.services.orgs.orgs.is_multi_org_allowed", return_value=True)
+    @patch("src.routers.users._invalidate_session_cache")
+    async def test_config_update_records_plan_history(
+        self,
+        mock_invalidate,
+        mock_multi_org,
+        mock_request,
+        db,
+        admin_user,
+    ):
+        """Active-user overage bills in arrears, so every plan transition has to
+        leave a dated record. A config write that doesn't touch the plan must
+        not add noise to that log."""
+        from src.db.organization_plan_history import OrganizationPlanHistory
+
+        created = await create_org_with_config(
+            mock_request,
+            OrganizationCreate(
+                name="History Org", slug="history-org", email="history@org.com"
+            ),
+            admin_user,
+            db,
+            OrganizationConfigV2Base(plan="standard"),
+        )
+
+        async def _plans():
+            rows = (await db.execute(
+                select(OrganizationPlanHistory)
+                .where(OrganizationPlanHistory.org_id == created.id)
+                .order_by(OrganizationPlanHistory.id)
+            )).scalars().all()
+            return [r.plan for r in rows]
+
+        # Same plan, different customization: no new history row.
+        await update_org_with_config_no_auth(
+            mock_request,
+            OrganizationConfigV2Base(
+                plan="standard", customization={"landing": {"hero": "x"}}
+            ),
+            created.id,
+            db,
+        )
+        assert await _plans() == []
+
+        # Plan actually changes: recorded.
+        await update_org_with_config_no_auth(
+            mock_request, OrganizationConfigV2Base(plan="pro"), created.id, db
+        )
+        assert await _plans() == ["pro"]
+
+        # And again on the way back down.
+        await update_org_with_config_no_auth(
+            mock_request, OrganizationConfigV2Base(plan="standard"), created.id, db
+        )
+        assert await _plans() == ["pro", "standard"]
 
     @pytest.mark.asyncio
     @patch("src.services.orgs.orgs.is_multi_org_allowed", return_value=True)
@@ -401,6 +459,7 @@ class TestOrgCreationAndListingWave3:
             (update_org, (OrganizationUpdate(name="Missing", slug="missing"),)),
             (update_org_logo, (SimpleNamespace(filename="logo.png"),)),
             (update_org_favicon, (SimpleNamespace(filename="favicon.png"),)),
+            (update_org_square_logo, (SimpleNamespace(filename="square.png"),)),
             (update_org_thumbnail, (SimpleNamespace(filename="thumbnail.png"),)),
             (update_org_preview, (SimpleNamespace(filename="preview.png"),)),
             (delete_org, tuple()),
@@ -487,9 +546,14 @@ class TestOrgCreationAndListingWave3:
             "src.services.orgs.orgs.upload_org_favicon",
             new_callable=AsyncMock,
             return_value="stored-favicon.png",
+        ), patch(
+            "src.services.orgs.orgs.upload_org_square_logo",
+            new_callable=AsyncMock,
+            return_value="stored-square.png",
         ):
             missing_config_calls = [
                 (update_org_favicon, (SimpleNamespace(filename="favicon.png"),)),
+                (update_org_square_logo, (SimpleNamespace(filename="square.png"),)),
                 (update_org_signup_mechanism, ("inviteOnly",)),
                 (update_org_ai_config, (True,)),
                 (update_org_communities_config, (True,)),
@@ -507,7 +571,6 @@ class TestOrgCreationAndListingWave3:
                         text_color="dark",
                     ),
                 )),
-                (update_org_landing, ({"headline": "Hello"},)),
                 (update_org_seo_config, (
                     SeoOrgConfig(
                         default_meta_title_suffix="Suffix",
@@ -520,6 +583,9 @@ class TestOrgCreationAndListingWave3:
                 with pytest.raises(HTTPException) as exc_info:
                     await func(mock_request, *args, org.id, admin_user, db)
                 assert exc_info.value.status_code == 404
+            # A classic landing PUT needs no config: it publishes the default home page.
+            out = await update_org_landing(mock_request, {"headline": "Hello"}, org.id, admin_user, db)
+            assert out["page"]["published_version"] == 1
 
     @pytest.mark.asyncio
     async def test_api_token_dict_rights_update_allowed_and_denied(
@@ -844,8 +910,9 @@ class TestOrgConfigBranchesWave3:
         assert stored.config["general"]["footer_text"] == "Footer text"
         assert stored.config["general"]["font"] == "Inter"
         assert stored.config["general"]["watermark"] is False
+        assert stored.config["general"]["watermark_opt_in"] is False
         assert stored.config["general"]["auth_branding"]["welcome_message"] == "Welcome"
-        assert stored.config["landing"] == {"hero": "Hello"}
+        assert stored.config.get("landing") in (None, {})
         assert stored.config["seo"]["default_meta_description"] == "SEO desc"
         assert stored.config["features"]["members"]["signup_mode"] == "inviteOnly"
         assert "model" not in stored.config["features"]["ai"]
@@ -883,6 +950,9 @@ class TestOrgConfigBranchesWave3:
             "src.services.orgs.orgs.rbac_check",
             new_callable=AsyncMock,
             return_value=True,
+        ), patch(
+            "src.services.orgs.orgs.require_org_role_permission",
+            new_callable=AsyncMock,
         ), patch(
             "src.services.orgs.orgs.upload_org_favicon",
             new_callable=AsyncMock,
@@ -1008,14 +1078,15 @@ class TestOrgConfigBranchesWave3:
         assert stored.config["customization"]["general"]["footer_text"] == "Footer v2"
         assert stored.config["customization"]["general"]["font"] == "Manrope"
         assert stored.config["customization"]["general"]["watermark"] is True
+        assert stored.config["customization"]["general"]["watermark_opt_in"] is True
         assert stored.config["customization"]["auth_branding"]["welcome_message"] == "Welcome v2"
-        assert stored.config["customization"]["landing"] == {"headline": "Hello v2"}
+        assert (stored.config["customization"].get("landing") or {}) == {}
         assert stored.config["customization"]["seo"]["default_meta_description"] == "SEO v2"
         assert stored.config["admin_toggles"]["members"]["signup_mode"] == "inviteOnly"
         assert stored.config["admin_toggles"]["ai"]["disabled"] is False
         assert stored.config["admin_toggles"]["ai"]["copilot_enabled"] is False
-        assert stored.config["admin_toggles"]["communities"]["disabled"] is False
-        assert stored.config["admin_toggles"]["payments"]["disabled"] is True
+        assert stored.config["admin_toggles"]["communities"]["org_disabled"] is False
+        assert stored.config["admin_toggles"]["payments"]["org_disabled"] is True
 
 
 class TestOrgRbacWave3:
@@ -1155,7 +1226,50 @@ class TestOrgRbacWave3:
             select(OrganizationConfig).where(OrganizationConfig.org_id == org.id)
         )).scalars().first()
         assert result == {"detail": "Analytics configuration updated"}
-        assert stored.config["admin_toggles"]["analytics"]["disabled"] is False
+        assert stored.config["admin_toggles"]["analytics"]["org_disabled"] is False
+        # The backoffice staff member kill switch is not touched by the org's own toggle.
+        assert "disabled" not in stored.config["admin_toggles"]["analytics"]
+
+    @pytest.mark.asyncio
+    async def test_update_org_feature_toggle_writes_org_choice(self, mock_request, db, org, admin_user):
+        from src.services.orgs.orgs import update_org_feature_toggle
+
+        await _make_org_config(
+            db,
+            org,
+            {
+                "config_version": "2.0",
+                "customization": {},
+                "admin_toggles": {"live_sessions": {"disabled": True}},
+            },
+        )
+
+        with patch(
+            "src.services.orgs.orgs.rbac_check",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            await update_org_feature_toggle(
+                mock_request, "live_sessions", False, org.id, admin_user, db,
+            )
+
+        stored = (await db.execute(
+            select(OrganizationConfig).where(OrganizationConfig.org_id == org.id)
+        )).scalars().first()
+        assert stored.config["admin_toggles"]["live_sessions"] == {
+            "disabled": True,
+            "org_disabled": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_org_feature_toggle_rejects_unknown_feature(self, mock_request, db, org, admin_user):
+        from src.services.orgs.orgs import update_org_feature_toggle
+
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_feature_toggle(
+                mock_request, "sso", False, org.id, admin_user, db,
+            )
+        assert exc_info.value.status_code == 400
 
 
 class TestUpdateOrgWithConfigNoAuthMissingOrg:

@@ -6,23 +6,7 @@ import { getUserAvatarMediaDirectory } from '@services/media/media';
 import { apiFetch } from '@services/utils/ts/requests';
 import { useQuery } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/query/keys';
-import {
-    Activity,
-    Award,
-    BarChart3,
-    CheckCircle2,
-    ChevronsUp,
-    Clock,
-    Flame,
-    LineChart as LineChartIcon,
-    Medal,
-    MessagesSquare,
-    Minus,
-    Sparkles,
-    Target,
-    TrendingUp,
-    Trophy,
-} from 'lucide-react';
+import { Pulse, SealCheck, ChartBar, CheckCircle, CaretDoubleUp, Clock, Fire, ChartLine, Medal, ChatsCircle, Minus, Sparkle, Target, TrendUp, Trophy } from '@phosphor-icons/react'
 import React, { useMemo } from 'react';
 import {
     Area,
@@ -38,6 +22,7 @@ import {
     YAxis,
 } from 'recharts';
 import { useTranslation } from 'react-i18next';
+import { EmptyState, SectionCard } from '@components/Dashboard/Shared/DashKit/DashKit';
 
 type Submission = {
     assignmentusersubmission_uuid: string;
@@ -54,12 +39,39 @@ type Submission = {
         percentage_display?: string;
         tasks?: Array<{
             assignment_task_uuid: string;
+            title?: string;
             grade: number;
+            max_grade?: number;
+            // 0–100. The only field the difficulty chart may use: its axis is
+            // domain={[0, 100]} and the tooltip reads "x / 100", so raw points
+            // (which are out of the task's own max) would be plotted wrong.
+            percentage?: number;
             passed: boolean;
             display_grade: string;
         }>;
     };
 };
+
+// The submissions endpoint pages server-side (`limit` defaults to 50, caps at
+// 500) and returns a bare array. Analytics computed over an unpaginated call
+// silently described only the newest 50 submissions; the average, median,
+// pass rate and distribution were all wrong for any real cohort.
+const SUBMISSIONS_PAGE_SIZE = 500;
+// Hard stop so a server that ignores `offset` can't spin this loop forever.
+const SUBMISSIONS_MAX_PAGES = 20;
+
+async function fetchAllAssignmentSubmissions(assignment_uuid: string, access_token: string): Promise<Submission[]> {
+    const all: Submission[] = [];
+    for (let page = 0; page < SUBMISSIONS_MAX_PAGES; page++) {
+        const url = `${getAPIUrl()}assignments/assignment_${assignment_uuid}/submissions`
+            + `?limit=${SUBMISSIONS_PAGE_SIZE}&offset=${page * SUBMISSIONS_PAGE_SIZE}`;
+        const batch = await apiFetch(url, access_token);
+        if (!Array.isArray(batch)) break;
+        all.push(...batch);
+        if (batch.length < SUBMISSIONS_PAGE_SIZE) break;
+    }
+    return all;
+}
 
 const GRADE_BUCKETS = [
     { key: 'F', label: 'F', min: 0, max: 59, color: '#e11d48' },      // rose-600
@@ -79,7 +91,8 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
 
     const { data: submissions } = useQuery<Submission[]>({
         queryKey: queryKeys.assignments.analytics(assignment_uuid),
-        queryFn: () => apiFetch(`${getAPIUrl()}assignments/assignment_${assignment_uuid}/submissions`, access_token),
+        // Paged fetch: stats over a newest-50 slice are not stats.
+        queryFn: () => fetchAllAssignmentSubmissions(assignment_uuid, access_token),
         enabled: !!(assignment_uuid && access_token),
         staleTime: 10_000,
         refetchInterval: 30_000,
@@ -100,7 +113,7 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
             (s) => (s.overall_feedback || '').trim().length > 0
         ).length;
 
-        // Work in percentage space — the raw `grade` field is a points sum
+        // Work in percentage space: the raw `grade` field is a points sum
         // (e.g. 267/500), not a 0–100 value, so it can't drive stats or
         // distribution buckets directly.
         const pctValues = graded
@@ -181,10 +194,19 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
         for (const s of graded) {
             const tArr = s.grade_display?.tasks || [];
             for (const ts of tArr) {
+                // Aggregate the 0–100 `percentage`, never the raw `grade`: the
+                // chart's X axis is domain={[0, 100]} and its tooltip renders
+                // "value / 100", so points out of a per-task max would be
+                // plotted against the wrong scale. Fall back to deriving the
+                // percentage from grade/max_grade, and skip the entry entirely
+                // when neither is usable so the card degrades to its empty
+                // state instead of charting zeroes.
+                const pct = taskEntryPct(ts);
+                if (pct === null) continue;
                 const key = ts.assignment_task_uuid;
                 const entry = taskAgg.get(key) || { total: 0, sum: 0, passed: 0 };
                 entry.total += 1;
-                entry.sum += Number(ts.grade) || 0;
+                entry.sum += pct;
                 if (ts.passed) entry.passed += 1;
                 taskAgg.set(key, entry);
             }
@@ -236,10 +258,10 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
 
     if (isLoading) {
         return (
-            <div className="flex flex-col w-full h-full custom-dots-bg overflow-y-auto">
-                <div className="px-10 pt-6 pb-10 flex flex-col space-y-4 animate-pulse">
+            <div className="flex flex-col w-full min-w-0 lg:h-full lg:overflow-y-auto">
+                <div className="px-4 sm:px-6 lg:px-10 pt-5 sm:pt-6 pb-10 flex flex-col space-y-4 animate-pulse">
                     {/* KPI row skeleton */}
-                    <div className="grid grid-cols-4 gap-3">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                         {[1, 2, 3, 4].map((i) => (
                             <div key={i} className="bg-white nice-shadow rounded-xl px-4 py-3.5 space-y-3">
                                 <div className="w-8 h-8 bg-gray-100 rounded-lg" />
@@ -251,9 +273,9 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                         ))}
                     </div>
                     {/* Charts skeleton */}
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                         {[1, 2].map((i) => (
-                            <div key={i} className="bg-white nice-shadow rounded-xl p-4 h-64" />
+                            <div key={i} className="bg-white nice-shadow rounded-2xl p-4 h-64" />
                         ))}
                     </div>
                 </div>
@@ -263,52 +285,54 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
 
     if (isEmpty) {
         return (
-            <div className="flex flex-col w-full h-full custom-dots-bg">
-                <div className="flex flex-col items-center justify-center h-full text-gray-400 gap-3">
-                    <div className="bg-gray-100 rounded-2xl p-4">
-                        <BarChart3 size={28} />
+            <div className="flex flex-col w-full min-w-0 lg:h-full">
+                <div className="px-4 sm:px-6 lg:px-10 pt-5 sm:pt-6 pb-10">
+                    <div className="bg-white nice-shadow rounded-2xl">
+                        <EmptyState
+                            icon={<ChartBar size={22} />}
+                            title={t('dashboard.assignments.analytics.empty.title')}
+                            description={t('dashboard.assignments.analytics.empty.description')}
+                        />
                     </div>
-                    <p className="text-sm font-semibold">{t('dashboard.assignments.analytics.empty.title')}</p>
-                    <p className="text-xs text-gray-400 max-w-sm text-center">{t('dashboard.assignments.analytics.empty.description')}</p>
                 </div>
             </div>
         );
     }
 
     return (
-        <div className="flex flex-col w-full h-full custom-dots-bg overflow-y-auto">
-            <div className="px-10 pt-6 pb-10 flex flex-col space-y-4">
+        <div className="flex flex-col w-full min-w-0 lg:h-full lg:overflow-y-auto">
+            <div className="px-4 sm:px-6 lg:px-10 pt-5 sm:pt-6 pb-10 flex flex-col space-y-4">
                 {/* KPI row */}
-                <div className="grid grid-cols-4 gap-3">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                     <KpiCard
-                        icon={<Target size={14} className="text-indigo-600" />}
+                        icon={<Target size={16} className="text-indigo-600" />}
                         iconBg="bg-indigo-50"
                         label={t('dashboard.assignments.analytics.kpis.average')}
-                        value={noGraded ? '—' : avgFmt.primary}
+                        value={noGraded ? 'n/a' : avgFmt.primary}
                         sub={noGraded ? undefined : avgFmt.secondary}
                     />
                     <KpiCard
-                        icon={<Minus size={14} className="text-sky-600" />}
+                        icon={<Minus size={16} className="text-sky-600" />}
                         iconBg="bg-sky-50"
                         label={t('dashboard.assignments.analytics.kpis.median')}
-                        value={noGraded ? '—' : medianFmt.primary}
+                        value={noGraded ? 'n/a' : medianFmt.primary}
                         sub={noGraded ? undefined : medianFmt.secondary}
                     />
                     <KpiCard
-                        icon={<Award size={14} className="text-emerald-600" />}
+                        icon={<SealCheck size={16} className="text-emerald-600" />}
                         iconBg="bg-emerald-50"
                         label={t('dashboard.assignments.analytics.kpis.pass_rate')}
-                        value={noGraded ? '—' : `${Math.round(stats.passRate)}%`}
+                        value={noGraded ? 'n/a' : `${Math.round(stats.passRate)}%`}
                         sub={noGraded ? undefined : t('dashboard.assignments.analytics.kpis.pass_rate_sub', {
                             passed: stats.passedCount,
                             total: stats.gradedCount,
                         })}
                     />
                     <KpiCard
-                        icon={<Clock size={14} className="text-amber-600" />}
+                        icon={<Clock size={16} className="text-amber-600" />}
                         iconBg="bg-amber-50"
                         label={t('dashboard.assignments.analytics.kpis.on_time')}
-                        value={stats.total === 0 ? '—' : `${Math.round(stats.onTimeRate)}%`}
+                        value={stats.total === 0 ? 'n/a' : `${Math.round(stats.onTimeRate)}%`}
                         sub={stats.total === 0 ? undefined : t('dashboard.assignments.analytics.kpis.on_time_sub', {
                             late: stats.lateCount,
                             total: stats.total,
@@ -317,37 +341,37 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                 </div>
 
                 {/* Secondary metrics strip */}
-                <div className="grid grid-cols-4 gap-3">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                     <MiniStat
-                        icon={<ChevronsUp size={12} />}
+                        icon={<CaretDoubleUp size={12} />}
                         label={t('dashboard.assignments.analytics.mini.highest')}
-                        value={noGraded ? '—' : formatMini(highestFmt)}
+                        value={noGraded ? 'n/a' : formatMini(highestFmt)}
                         tone="emerald"
                     />
                     <MiniStat
-                        icon={<TrendingUp size={12} className="rotate-180" />}
+                        icon={<TrendUp size={12} className="rotate-180" />}
                         label={t('dashboard.assignments.analytics.mini.lowest')}
-                        value={noGraded ? '—' : formatMini(lowestFmt)}
+                        value={noGraded ? 'n/a' : formatMini(lowestFmt)}
                         tone="rose"
                     />
                     <MiniStat
-                        icon={<Activity size={12} />}
+                        icon={<Pulse size={12} />}
                         label={t('dashboard.assignments.analytics.mini.spread')}
-                        value={noGraded ? '—' : `${Math.round(stats.spread)}%`}
+                        value={noGraded ? 'n/a' : `${Math.round(stats.spread)}%`}
                         tone="violet"
                     />
                     <MiniStat
-                        icon={<MessagesSquare size={12} />}
+                        icon={<ChatsCircle size={12} />}
                         label={t('dashboard.assignments.analytics.mini.feedback')}
-                        value={noGraded ? '—' : `${Math.round(stats.feedbackRate)}%`}
+                        value={noGraded ? 'n/a' : `${Math.round(stats.feedbackRate)}%`}
                         tone="sky"
                     />
                 </div>
 
                 {/* Grade distribution + Submission timeline */}
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <ChartCard
-                        icon={<BarChart3 size={14} />}
+                        icon={<ChartBar size={18} />}
                         title={t('dashboard.assignments.analytics.distribution.title')}
                         subtitle={t('dashboard.assignments.analytics.distribution.subtitle')}
                     >
@@ -379,7 +403,7 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                     </ChartCard>
 
                     <ChartCard
-                        icon={<LineChartIcon size={14} />}
+                        icon={<ChartLine size={18} />}
                         title={t('dashboard.assignments.analytics.timeline.title')}
                         subtitle={t('dashboard.assignments.analytics.timeline.subtitle')}
                     >
@@ -433,7 +457,7 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                                         type="monotone"
                                         dataKey="submitted"
                                         stroke="#6366f1"
-                                        strokeWidth={2}
+                                       
                                         fill="url(#submittedGrad)"
                                         name={t('dashboard.assignments.analytics.timeline.submitted')}
                                         dot={{ r: 3, strokeWidth: 0, fill: '#6366f1' }}
@@ -442,7 +466,7 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                                         type="monotone"
                                         dataKey="graded"
                                         stroke="#10b981"
-                                        strokeWidth={2}
+                                       
                                         fill="url(#gradedGrad)"
                                         name={t('dashboard.assignments.analytics.timeline.graded')}
                                         dot={{ r: 3, strokeWidth: 0, fill: '#10b981' }}
@@ -455,7 +479,7 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
 
                 {/* Task difficulty */}
                 <ChartCard
-                    icon={<Flame size={14} />}
+                    icon={<Fire size={18} />}
                     title={t('dashboard.assignments.analytics.tasks.title')}
                     subtitle={t('dashboard.assignments.analytics.tasks.subtitle')}
                 >
@@ -482,7 +506,7 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                                     <Tooltip
                                         cursor={{ fill: '#f9fafb' }}
                                         contentStyle={{ fontSize: 12, borderRadius: 8, border: 'none', boxShadow: '0 2px 10px rgba(0,0,0,0.08)' }}
-                                        formatter={(value: any, name: any, props: any) => {
+                                        formatter={(value: any, name: any, _props: any) => {
                                             if (name === 'avg') return [`${value} / 100`, t('dashboard.assignments.analytics.tasks.avg_grade')];
                                             return [value, name];
                                         }}
@@ -513,9 +537,9 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                 </ChartCard>
 
                 {/* Top performers + Needs attention */}
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <ChartCard
-                        icon={<Trophy size={14} />}
+                        icon={<Trophy size={18} />}
                         title={t('dashboard.assignments.analytics.top.title')}
                         subtitle={t('dashboard.assignments.analytics.top.subtitle')}
                     >
@@ -537,13 +561,13 @@ function AssignmentAnalyticsSubPage({ assignment_uuid }: { assignment_uuid: stri
                     </ChartCard>
 
                     <ChartCard
-                        icon={<Sparkles size={14} />}
+                        icon={<Sparkle size={18} />}
                         title={t('dashboard.assignments.analytics.attention.title')}
                         subtitle={t('dashboard.assignments.analytics.attention.subtitle')}
                     >
                         {strugglingStudents.length === 0 ? (
                             <div className="flex items-center justify-center h-40 text-xs text-gray-400 font-medium flex-col gap-2">
-                                <CheckCircle2 size={20} className="text-emerald-400" />
+                                <CheckCircle size={20} className="text-emerald-400" />
                                 <span>{t('dashboard.assignments.analytics.attention.empty')}</span>
                             </div>
                         ) : (
@@ -581,19 +605,15 @@ function KpiCard({
     hint?: string;
 }) {
     return (
-        <div className="bg-white nice-shadow rounded-xl px-4 py-3.5 flex flex-col space-y-2">
-            <div className="flex items-center justify-between">
-                <div className={`${iconBg} rounded-lg p-1.5`}>{icon}</div>
-                {hint && (
-                    <span className="text-[9px] uppercase tracking-wider font-semibold text-gray-300">
-                        {hint}
-                    </span>
-                )}
-            </div>
-            <div>
-                <p className="text-[10px] uppercase tracking-wide font-semibold text-gray-400">{label}</p>
-                <p className="text-2xl font-bold text-gray-900 leading-tight">{value}</p>
-                {sub && <p className="text-[11px] text-gray-400 font-medium -mt-0.5">{sub}</p>}
+        <div className="bg-white nice-shadow rounded-2xl px-4 py-3.5 flex items-start gap-3 min-w-0">
+            <div className={`${iconBg} w-9 h-9 rounded-xl flex items-center justify-center shrink-0`}>{icon}</div>
+            <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs text-neutral-500 truncate">{label}</p>
+                    {hint && <span className="text-[10px] font-semibold text-neutral-300">{hint}</span>}
+                </div>
+                <p className="text-xl font-bold text-neutral-900 tabular-nums leading-tight">{value}</p>
+                {sub && <p className="text-xs text-neutral-400 truncate">{sub}</p>}
             </div>
         </div>
     );
@@ -619,13 +639,13 @@ function MiniStat({
 }) {
     const style = TONE_STYLES[tone];
     return (
-        <div className={`bg-white nice-shadow rounded-xl px-3 py-2.5 flex items-center gap-2.5`}>
-            <div className={`${style.bg} ${style.text} rounded-md p-1.5 ring-1 ring-inset ${style.ring}`}>
+        <div className="bg-white nice-shadow rounded-2xl px-3.5 py-2.5 flex items-center gap-2.5 min-w-0">
+            <div className={`${style.bg} ${style.text} w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ring-1 ring-inset ${style.ring}`}>
                 {icon}
             </div>
             <div className="flex-1 min-w-0">
-                <p className="text-[10px] uppercase tracking-wide font-semibold text-gray-400 truncate">{label}</p>
-                <p className="text-sm font-bold text-gray-900 -mt-0.5 truncate">{value}</p>
+                <p className="text-xs text-neutral-500 truncate">{label}</p>
+                <p className="text-sm font-bold text-neutral-900 tabular-nums truncate">{value}</p>
             </div>
         </div>
     );
@@ -643,18 +663,9 @@ function ChartCard({
     children: React.ReactNode;
 }) {
     return (
-        <div className="bg-white nice-shadow rounded-xl p-4 flex flex-col">
-            <div className="flex items-start justify-between mb-3">
-                <div className="flex items-center gap-2">
-                    <div className="bg-gray-100 rounded-md p-1.5 text-gray-600">{icon}</div>
-                    <div className="flex flex-col">
-                        <h3 className="text-sm font-bold text-gray-800 leading-tight">{title}</h3>
-                        {subtitle && <p className="text-[11px] text-gray-400 font-medium">{subtitle}</p>}
-                    </div>
-                </div>
-            </div>
+        <SectionCard icon={icon} title={title} description={subtitle} className="flex flex-col" bodyClassName="p-4 pt-3">
             {children}
-        </div>
+        </SectionCard>
     );
 }
 
@@ -669,7 +680,7 @@ function EmptyChart({ message }: { message: string }) {
 function PerformerRow({
     submission,
     rank,
-    tone,
+    tone: _tone,
     access_token,
 }: {
     submission: Submission;
@@ -769,6 +780,23 @@ function submissionPct(s: Submission): number | null {
     return null;
 }
 
+// Extract a 0–100 percentage from one per-task breakdown entry. Returns null
+// when the payload carries no usable number; the submissions list endpoint
+// hasn't always exposed a per-task breakdown, and the difficulty card must
+// fall back to its empty state rather than plot a flat row of zeroes.
+function taskEntryPct(ts: any): number | null {
+    const pct = Number(ts?.percentage);
+    if (!isNaN(pct) && ts?.percentage !== null && ts?.percentage !== undefined) {
+        return Math.max(0, Math.min(100, pct));
+    }
+    const grade = Number(ts?.grade);
+    const max = Number(ts?.max_grade);
+    if (!isNaN(grade) && !isNaN(max) && max > 0) {
+        return Math.max(0, Math.min(100, (grade / max) * 100));
+    }
+    return null;
+}
+
 function pctToLetter(pct: number): string {
     if (pct >= 90) return 'A';
     if (pct >= 80) return 'B';
@@ -786,7 +814,7 @@ function pctToGpa(pct: number): string {
 // grading type. Returns a prominent primary string + optional secondary
 // (e.g. for ALPHABET we show the letter and a "53%" subtitle).
 function formatGradeValue(pct: number, gradingType?: string): { primary: string; secondary?: string } {
-    if (pct === null || pct === undefined || isNaN(pct)) return { primary: '—' };
+    if (pct === null || pct === undefined || isNaN(pct)) return { primary: 'n/a' };
     const rounded = Math.round(pct);
     switch (gradingType) {
         case 'ALPHABET':

@@ -1,9 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 
 import ExternalVideo from '../components/Objects/Editor/Extensions/ExternalVideo/ExternalVideo.ts'
+import { getNodeViewComponent } from '../components/Objects/Editor/core/nodeView.ts'
 import { safeExternalUrl } from '../services/security/url.ts'
 
 describe('external video block', () => {
+  test('provides a view to the static learner renderer', () => {
+    const renderer = ExternalVideo.config.addNodeView?.call({})
+    expect(getNodeViewComponent(renderer)).not.toBeNull()
+  })
+
   test('has a stable node name and content attributes', () => {
     const attributes = ExternalVideo.config.addAttributes?.call({})
 

@@ -17,7 +17,7 @@ function SourceCodeOffer() {
       href={sourceCodeUrl}
       target="_blank"
       rel="noopener noreferrer"
-      className="fixed bottom-3 left-3 z-[9999] rounded-full border border-gray-200 bg-white/90 px-3 py-1.5 text-[11px] font-medium text-gray-500 shadow-sm backdrop-blur transition-colors hover:text-gray-900"
+      className="fixed bottom-3 start-3 z-[9999] rounded-full border border-gray-200 bg-white/90 px-3 py-1.5 text-[11px] font-medium text-gray-500 shadow-sm backdrop-blur transition-colors hover:text-gray-900"
     >
       {t('common.source_code', { defaultValue: 'Source code' })}
     </a>

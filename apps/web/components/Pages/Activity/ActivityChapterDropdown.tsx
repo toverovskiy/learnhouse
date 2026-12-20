@@ -1,10 +1,12 @@
 'use client'
 import { useMediaQuery } from 'usehooks-ts'
-import { Check, FileText, ListTree, Video, X, StickyNote, Backpack, ArrowRight } from 'lucide-react'
+import { Check, FileText, ListTree, Video, X, StickyNote, Backpack, ArrowRight, Package, Puzzle, Globe, Radio, Zap } from 'lucide-react'
+import { MarkdownLogo } from '@phosphor-icons/react'
 import { getUriWithOrg } from '@services/config/config'
 import Link from 'next/link'
 import React from 'react'
 import { useTranslation } from 'react-i18next'
+import { ChapterEmoji } from '@components/Objects/Courses/ChapterEmoji/ChapterEmoji'
 
 interface ActivityChapterDropdownProps {
   course: any
@@ -55,7 +57,9 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
   };
 
   // Function to get the appropriate icon for activity type
-  const getActivityTypeIcon = (activityType: string) => {
+  const getActivityTypeIcon = (activityType: string, activitySubType?: string) => {
+    if (activitySubType === 'SUBTYPE_DYNAMIC_MARKDOWN') return <MarkdownLogo size={10} />;
+    if (activitySubType === 'SUBTYPE_DYNAMIC_EMBED') return <Globe size={10} />;
     switch (activityType) {
       case 'TYPE_VIDEO':
         return <Video size={10} />;
@@ -65,12 +69,22 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
         return <StickyNote size={10} />;
       case 'TYPE_ASSIGNMENT':
         return <Backpack size={10} />;
+      case 'TYPE_SCORM':
+        return <Package size={10} />;
+      case 'TYPE_LIVE_SESSION':
+        return <Radio size={10} />;
+      case 'TYPE_PLAY':
+        return <Zap size={10} />;
+      case 'TYPE_CUSTOM':
+        return <Puzzle size={10} />;
       default:
         return <FileText size={10} />;
     }
   };
 
-  const getActivityTypeLabel = (activityType: string) => {
+  const getActivityTypeLabel = (activityType: string, activitySubType?: string) => {
+    if (activitySubType === 'SUBTYPE_DYNAMIC_MARKDOWN') return t('activities.markdown');
+    if (activitySubType === 'SUBTYPE_DYNAMIC_EMBED') return t('activities.embed');
     switch (activityType) {
       case 'TYPE_VIDEO':
         return t('activities.video');
@@ -80,6 +94,14 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
         return t('activities.page');
       case 'TYPE_ASSIGNMENT':
         return t('activities.assignment');
+      case 'TYPE_SCORM':
+        return t('activities.scorm');
+      case 'TYPE_LIVE_SESSION':
+        return t('activities.live_session');
+      case 'TYPE_PLAY':
+        return t('activities.play', 'Play');
+      case 'TYPE_CUSTOM':
+        return t('activities.custom');
       default:
         return t('activities.learning_material');
     }
@@ -92,15 +114,15 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
         aria-expanded={isOpen}
         aria-haspopup="true"
         className="bg-white rounded-full px-5 nice-shadow flex items-center space-x-2 p-2.5 text-gray-700 hover:bg-gray-50 transition delay-150 duration-300 ease-in-out"
-        aria-label="View all activities"
-        title="View all activities"
+        aria-label={t('activities.view_all_activities')}
+        title={t('activities.view_all_activities')}
       >
         <ListTree size={17} />
         <span className="text-xs font-bold">{t('courses.chapters')}</span>
       </button>
       
       {isOpen && (
-        <div className={`absolute z-dropdown mt-2 ${isMobile ? 'right-0 w-[90vw] sm:w-72' : 'right-0 w-72'} max-h-[70vh] cursor-pointer overflow-y-auto bg-white rounded-lg shadow-xl border border-gray-200 py-1 animate-in fade-in duration-200`}>
+        <div className={`absolute z-dropdown mt-2 ${isMobile ? 'end-0 w-[90vw] sm:w-72' : 'end-0 w-72'} max-h-[70vh] cursor-pointer overflow-y-auto bg-white rounded-lg shadow-xl border border-gray-200 py-1 animate-in fade-in duration-200`}>
           <div className="px-3 py-1.5 border-b border-gray-100 flex justify-between items-center">
             <h3 className="text-sm font-semibold text-gray-800">{t('courses.course_content')}</h3>
             <button 
@@ -119,7 +141,7 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
                     <div className="bg-gray-500 text-white text-[10px] font-bold rounded-full w-4 h-4 flex items-center justify-center">
                       {index + 1}
                     </div>
-                    <span>{chapter.name}</span>
+                    <span><ChapterEmoji chapter={chapter} />{chapter.name}</span>
                   </div>
                 </div>
                 <div className="py-0.5">
@@ -148,7 +170,7 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
                       >
                         <div 
                           className={`group hover:bg-neutral-50 transition-colors px-3 py-2 ${
-                            isCurrent ? 'bg-neutral-50 border-l-2 border-neutral-300 pl-2.5 font-medium' : ''
+                            isCurrent ? 'bg-neutral-50 border-s-2 border-neutral-300 ps-2.5 font-medium' : ''
                           }`}
                         >
                           <div className="flex space-x-2 items-center">
@@ -175,9 +197,9 @@ export default function ActivityChapterDropdown(props: ActivityChapterDropdownPr
                                 )}
                               </div>
                               <div className="flex items-center space-x-1 mt-0.5 text-neutral-400">
-                                {getActivityTypeIcon(activity.activity_type)}
+                                {getActivityTypeIcon(activity.activity_type, activity.activity_sub_type)}
                                 <span className="text-[10px] font-medium">
-                                  {getActivityTypeLabel(activity.activity_type)}
+                                  {getActivityTypeLabel(activity.activity_type, activity.activity_sub_type)}
                                 </span>
                               </div>
                             </div>

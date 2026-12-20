@@ -14,11 +14,10 @@ import VideoBlock from './Extensions/Video/VideoBlock'
 import AudioBlock from './Extensions/Audio/AudioBlock'
 import MathEquationBlock from './Extensions/MathEquation/MathEquationBlock'
 import PDFBlock from './Extensions/PDF/PDFBlock'
+import H5PBlock from './Extensions/H5P/H5PBlock'
+import LibraryBlock from './Extensions/Library/LibraryBlock'
 import QuizBlock from './Extensions/Quiz/QuizBlock'
-import { Table } from '@tiptap/extension-table'
-import TableCell from '@tiptap/extension-table-cell'
-import TableHeader from '@tiptap/extension-table-header'
-import TableRow from '@tiptap/extension-table-row'
+import { plusExtensions } from '@components/Objects/Editor/Extensions/Plus'
 import { getLinkExtension } from './EditorConf'
 import WebPreview from './Extensions/WebPreview/WebPreview'
 import ExternalVideo from './Extensions/ExternalVideo/ExternalVideo'
@@ -26,14 +25,23 @@ import EmbedObjects from './Extensions/EmbedObjects/EmbedObjects'
 import Badges from './Extensions/Badges/Badges'
 import Buttons from './Extensions/Buttons/Buttons'
 import Flipcard from './Extensions/Flipcard/Flipcard'
+import FlipcardGrid from './Extensions/Flipcard/FlipcardGrid'
 import Scenarios from './Extensions/Scenarios/Scenarios'
+import { experienceExtensions } from './Extensions/Experiences/extensions'
 import CodePlayground from './Extensions/CodePlayground/CodePlayground'
 import UserBlock from './Extensions/Users/UserBlock'
 import MagicBlock from './Extensions/MagicBlocks/MagicBlock'
+import Callout from './Extensions/Callout/Callout'
+import ConditionalBlock from './Extensions/Dynamic/ConditionalBlock'
+import DynamicVariable from './Extensions/Dynamic/DynamicVariable'
+import { CommunityTag } from '@components/Objects/Communities/Tags/CommunityTag'
+import { normalizeCalloutContent } from './Extensions/Callout/calloutContent'
+// Previews render without editor comment marks (this schema doesn't know them).
+import { stripCommentMarks } from './Comments/commentContent'
 
-// Lowlight — slim grammar set; see editorLowlight.ts
+// Lowlight with a slim grammar set; see editorLowlight.ts
 import { lowlight } from './editorLowlight'
-import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
+import { LHCodeBlock as CodeBlockLowlight, ToggleBlock, DividerStyle, TEXT_MARKS } from './Blocks/extensions'
 
 interface EditorPreviewProps {
   content: any
@@ -60,6 +68,7 @@ function EditorPreview({ content, activity }: EditorPreviewProps) {
           },
         },
       }),
+      Callout,
       InfoCallout.configure({
         editable: false,
       }),
@@ -83,6 +92,14 @@ function EditorPreview({ content, activity }: EditorPreviewProps) {
         activity: activity,
       }),
       PDFBlock.configure({
+        editable: false,
+        activity: activity,
+      }),
+      H5PBlock.configure({
+        editable: false,
+        activity: activity,
+      }),
+      LibraryBlock.configure({
         editable: false,
         activity: activity,
       }),
@@ -113,12 +130,10 @@ function EditorPreview({ content, activity }: EditorPreviewProps) {
         editable: false,
         activity: activity,
       }),
-      Table.configure({
-        resizable: false,
-      }),
-      TableRow,
-      TableHeader,
-      TableCell,
+      ...plusExtensions({ mode: 'preview', activity: activity }),
+      ToggleBlock,
+      DividerStyle,
+      ...TEXT_MARKS,
       getLinkExtension(),
       WebPreview.configure({
         editable: false,
@@ -132,10 +147,15 @@ function EditorPreview({ content, activity }: EditorPreviewProps) {
         editable: false,
         activity: activity,
       }),
+      FlipcardGrid.configure({
+        editable: false,
+        activity: activity,
+      }),
       Scenarios.configure({
         editable: false,
         activity: activity,
       }),
+      ...experienceExtensions({ editable: false, activity }),
       CodePlayground.configure({
         editable: false,
         activity: activity,
@@ -144,16 +164,24 @@ function EditorPreview({ content, activity }: EditorPreviewProps) {
         editable: false,
         activity: activity,
       }),
+      ConditionalBlock,
+      DynamicVariable,
+      CommunityTag,
     ],
-    content: content,
+    content: normalizeCalloutContent(stripCommentMarks(content)),
     immediatelyRender: false,
   })
 
-  // Update content when it changes
+  // Update content when it changes. The editor was created with the first
+  // value, so skip that one. Deferred: React node views mount with flushSync,
+  // which React refuses while it is still committing this render.
+  const initialContent = React.useRef(content)
   React.useEffect(() => {
-    if (editor && content) {
-      editor.commands.setContent(content)
-    }
+    if (!editor || !content || content === initialContent.current) return
+    initialContent.current = content
+    queueMicrotask(() => {
+      if (!editor.isDestroyed) editor.commands.setContent(normalizeCalloutContent(stripCommentMarks(content)))
+    })
   }, [editor, content])
 
   if (!editor) {

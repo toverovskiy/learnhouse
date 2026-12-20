@@ -1,9 +1,9 @@
-import { useOrg } from '@components/Contexts/OrgContext';
+import { useOrgMembership } from '@components/Contexts/OrgContext';
 import { useLHSession } from '@components/Contexts/LHSessionContext';
 import { useMemo } from 'react';
 
 interface Role {
-    org: { id: number; org_uuid: string };
+    org: { id: number; org_uuid: string; is_demo?: boolean };
     role: {
         id: number;
         role_uuid: string;
@@ -82,7 +82,7 @@ interface UseAdminStatusReturn {
     isAdmin: boolean | null;
     // Can the user MANAGE the org (settings + billing)? Stricter than isAdmin
     // (dashboard access): an editor/maintainer may reach the dashboard, but only
-    // an org admin (or superadmin) manages the organization and its billing.
+    // an org admin (or backoffice) manages the organization and its billing.
     canManageOrg: boolean;
     loading: boolean;
     userRoles: Role[];
@@ -96,7 +96,41 @@ interface UseAdminStatusReturn {
  */
 export function canManageOrgFromSession(session: any, orgId?: number): boolean {
     if (!orgId) return false;
-    if (session?.data?.user?.is_superadmin === true) return true;
+    if (session?.data?.user?.is_backoffice_staff === true) return true;
+    const roles: Role[] = session?.data?.roles || [];
+    return roles.some(
+        (r) => r?.org?.id === orgId && r?.role?.rights?.organizations?.action_update === true,
+    );
+}
+
+/**
+ * Does the user run an organization of their own on this platform? This is what
+ * separates a LearnHouse customer (who gets the hub: switch workspaces, create
+ * one, billing) from someone who only joined a school as a member, for whom
+ * all of that is noise. The demo sandbox makes every visitor an admin, so it
+ * doesn't count.
+ */
+export function managesAnyOrgFromSession(session: any): boolean {
+    if (session?.data?.user?.is_backoffice_staff === true) return true;
+    const roles: Role[] = session?.data?.roles || [];
+    return roles.some(
+        (r) => !r?.org?.is_demo && r?.role?.rights?.organizations?.action_update === true,
+    );
+}
+
+/**
+ * Should the platform entry points (hub, create organization, demo) show? Yes
+ * for people who run an organization, and for prospects whose only
+ * organization is the demo. No for members of schools.
+ */
+export function seesPlatformHubFromSession(session: any): boolean {
+    if (managesAnyOrgFromSession(session)) return true;
+    const roles: Role[] = session?.data?.roles || [];
+    return roles.length > 0 && roles.every((r) => r?.org?.is_demo === true);
+}
+
+/** Does the user hold an org-managing role in this org (backoffice aside)? */
+export function hasManagingRoleFromSession(session: any, orgId?: number): boolean {
     const roles: Role[] = session?.data?.roles || [];
     return roles.some(
         (r) => r?.org?.id === orgId && r?.role?.rights?.organizations?.action_update === true,
@@ -189,51 +223,51 @@ function extractRightsFromRoles(userRoles: Role[], orgId: number): Rights | null
     return mergedRights;
 }
 
-// Full-access rights object for superadmins
-const SUPERADMIN_RIGHTS: Rights = {
-    courses: { action_create: true, action_read: true, action_read_own: true, action_update: true, action_update_own: true, action_delete: true, action_delete_own: true },
-    users: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    usergroups: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    folders: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    media: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    organizations: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    coursechapters: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    activities: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    roles: { action_create: true, action_read: true, action_update: true, action_delete: true },
-    dashboard: { action_access: true },
-};
-
 function useAdminStatus(): UseAdminStatusReturn {
     const session = useLHSession() as any;
-    const org = useOrg() as any;
+    const { org, orgslug } = useOrgMembership() as any;
 
     const roles = session.data?.roles;
     const userRoles: Role[] = useMemo(() => roles || [], [roles]);
     const orgId = org?.id;
     const isAuthenticated = session.status === 'authenticated';
-    const isSuperadmin = session.data?.user?.is_superadmin === true;
 
+    // A platform backoffice staff member's own session gets an org's rights from its real
+    // membership there, like anyone else. Acting inside an org they don't
+    // belong to goes through an impersonation (impersonation), started from
+    // the platform console: bounded, attributed and audited. The old "enter
+    // any org as yourself" elevation is gone (the API no longer lets those
+    // writes through either).
     const rights = useMemo(
         () => {
             if (!isAuthenticated || !orgId) return null;
-            // Superadmins get full access to all orgs without needing a role entry
-            if (isSuperadmin) return SUPERADMIN_RIGHTS;
             return extractRightsFromRoles(userRoles, orgId);
         },
-        [isAuthenticated, userRoles, orgId, isSuperadmin]
+        [isAuthenticated, userRoles, orgId]
     );
 
     const isAdmin = useMemo(
-        () => (isAuthenticated && orgId ? isSuperadmin || rights?.dashboard?.action_access === true : false),
-        [isAuthenticated, orgId, isSuperadmin, rights]
+        () => (isAuthenticated && orgId ? rights?.dashboard?.action_access === true : false),
+        [isAuthenticated, orgId, rights]
     );
 
     const canManageOrg = useMemo(
-        () => (isAuthenticated && orgId ? isSuperadmin || rights?.organizations?.action_update === true : false),
-        [isAuthenticated, orgId, isSuperadmin, rights]
+        () => (isAuthenticated && orgId ? rights?.organizations?.action_update === true : false),
+        [isAuthenticated, orgId, rights]
     );
 
-    const loading = !isAuthenticated && session.status !== 'unauthenticated';
+    // Every right is derived per-org, so an unresolved org reads as "no rights"
+    // rather than "not known yet". Callers that redirect on !isAdmin would then
+    // bounce an admin off a deep-linked page during the first render, before
+    // OrgContext's fetch lands, and never again once react-query has the org
+    // cached, which is why it only ever happened on the first visit.
+    //
+    // A non-empty orgslug means we are inside an OrgProvider, so an absent
+    // org.id is "still loading" and not "this surface has no org at all"
+    // (the apex hub renders these hooks with no provider).
+    const orgPending = !!orgslug && !orgId;
+
+    const loading = (!isAuthenticated && session.status !== 'unauthenticated') || orgPending;
 
     return { isAdmin, canManageOrg, loading, userRoles, rights };
 }
