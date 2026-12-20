@@ -1,4 +1,5 @@
 import { getAPIUrl } from '@services/config/config'
+import { EXPERIENCE_NODE_NAMES } from '@components/Objects/Editor/Extensions/Experiences/experienceTypes'
 
 // Feature flag: Enable activity content generation (disabled for now)
 export const ENABLE_ACTIVITY_CONTENT_GENERATION = true
@@ -37,7 +38,7 @@ export interface CoursePlan {
   name: string
   description: string
   learnings: string
-  tags: string
+  tags: string[]
   chapters: ChapterPlan[]
 }
 
@@ -79,6 +80,8 @@ interface StreamChunk {
   content?: string
   session_uuid?: string
   message?: string
+  // Credits the generation charged (done event; ai-credits).
+  credits?: number | null
 }
 
 /**
@@ -132,9 +135,9 @@ export async function startCoursePlanningSession(
   orgId: number,
   prompt: string,
   accessToken: string,
-  onChunk: (chunk: string) => void,
-  onComplete: (sessionUuid: string) => void,
-  onError: (error: string) => void,
+  onChunk: (_chunk: string) => void,
+  onComplete: (_sessionUuid: string, _credits?: number | null) => void,
+  onError: (_error: string) => void,
   language: string = 'en',
   attachments?: Attachment[]
 ): Promise<void> {
@@ -182,9 +185,9 @@ export async function iterateCoursePlanning(
   sessionUuid: string,
   message: string,
   accessToken: string,
-  onChunk: (chunk: string) => void,
-  onComplete: (sessionUuid: string) => void,
-  onError: (error: string) => void,
+  onChunk: (_chunk: string) => void,
+  onComplete: (_sessionUuid: string, _credits?: number | null) => void,
+  onError: (_error: string) => void,
   currentPlan?: CoursePlan | null,
   attachments?: Attachment[]
 ): Promise<void> {
@@ -276,9 +279,9 @@ export async function generateActivityContent(
   courseName: string,
   courseDescription: string,
   accessToken: string,
-  onChunk: (chunk: string) => void,
-  onComplete: (sessionUuid: string) => void,
-  onError: (error: string) => void,
+  onChunk: (_chunk: string) => void,
+  onComplete: (_sessionUuid: string, _credits?: number | null) => void,
+  onError: (_error: string) => void,
   prompt?: string
 ): Promise<void> {
   const data = {
@@ -343,7 +346,8 @@ export async function saveActivityContent(
       }
     }
 
-    const data = await response.json()
+    // Drain the body so the connection can be reused; the payload isn't needed.
+    await response.json().catch(() => ({}))
     return { success: true }
   } catch (error) {
     console.error('[saveActivityContent] Exception:', error)
@@ -395,9 +399,9 @@ export async function getCoursePlanningSession(
  */
 async function processStream(
   response: Response,
-  onChunk: (chunk: string) => void,
-  onComplete: (sessionUuid: string) => void | Promise<void>,
-  onError: (error: string) => void
+  onChunk: (_chunk: string) => void,
+  onComplete: (_sessionUuid: string, _credits?: number | null) => void | Promise<void>,
+  onError: (_error: string) => void
 ): Promise<void> {
   const reader = response.body?.getReader()
   if (!reader) {
@@ -430,7 +434,7 @@ async function processStream(
             if (event.type === 'chunk' && event.content) {
               onChunk(event.content)
             } else if (event.type === 'done' && event.session_uuid) {
-              await onComplete(event.session_uuid)
+              await onComplete(event.session_uuid, event.credits ?? null)
             } else if (event.type === 'error' && event.message) {
               onError(event.message)
             }
@@ -527,7 +531,10 @@ function validateProseMirrorDoc(content: any): { valid: boolean; error?: string 
     'codeBlock', 'blockQuiz', 'flipcard', 'calloutInfo', 'calloutWarning',
     'blockEmbed', 'blockImage', 'blockVideo', 'blockPDF', 'blockMathEquation',
     'table', 'tableRow', 'tableCell', 'tableHeader', 'horizontalRule',
-    'hardBreak', 'text', 'scenarios', 'blockUser', 'blockWebPreview', 'button', 'badge'
+    'hardBreak', 'text', 'scenarios', 'blockUser', 'blockWebPreview', 'button', 'badge',
+    'blockLibrary', 'flipcardGrid',
+    // Experiences blocks (expSort, expSequence, …)
+    ...EXPERIENCE_NODE_NAMES,
   ])
 
   function checkNode(node: any, path: string): { valid: boolean; error?: string } {

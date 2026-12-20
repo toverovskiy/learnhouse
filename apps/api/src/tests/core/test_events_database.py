@@ -3,7 +3,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event as sa_event
+from sqlalchemy import event as sa_event, exc as sa_exc
 from sqlmodel import Session
 
 import src.core.events.database as database
@@ -107,15 +107,16 @@ async def test_connect_to_db_get_db_session_and_close_database():
 
 @pytest.mark.asyncio
 async def test_connect_to_db_runs_create_all_when_not_testing(monkeypatch):
-    """The `if not is_testing: await conn.run_sync(SQLModel.metadata.create_all)`
-    branch is unreachable under the normal TESTING=true env.  Patch the module-level
-    flag to False so the branch executes, then restore it."""
+    """With LEARNHOUSE_AUTO_MIGRATE off, startup only creates missing tables
+    (the migration path is covered in test_migrations.py). The branch is
+    unreachable under TESTING=true, so patch the module-level flag."""
     app = SimpleNamespace()
     create_all_calls = []
 
     original_is_testing = database.is_testing
     try:
         monkeypatch.setattr(database, "is_testing", False)
+        monkeypatch.setenv("LEARNHOUSE_AUTO_MIGRATE", "false")
         monkeypatch.setattr(
             "sqlmodel.SQLModel.metadata.create_all",
             lambda bind: create_all_calls.append(bind),
@@ -275,6 +276,37 @@ async def test_register_cache_hooks_cover_early_returns_and_history_failure(db, 
 
 
 @pytest.mark.asyncio
+async def test_org_config_change_busts_slug_cache_without_the_org_loaded(db, monkeypatch):
+    """A config write that never loads its Organization must still bust the
+    org-by-slug cache.
+
+    This is the shape of every org-policy save: the endpoint selects only
+    OrganizationConfig, so the identity map has no Organization to read the slug
+    from. The lookup misses without raising, so the SQL fallback has to run on a
+    miss and not only on an exception; otherwise the slug cache keeps serving
+    the pre-write config and the dashboard shows the old values back.
+    """
+    sync_session = db.sync_session
+    registrations = _capture_hooks(monkeypatch)
+    org_config_changed = registrations[(OrganizationConfig, "after_update")]
+
+    monkeypatch.setattr(database.Session, "object_session", lambda target: sync_session)
+    sync_session._org_slugs_to_invalidate = set()
+
+    org_config = OrganizationConfig(org_id=777, config={})
+    db.add(org_config)
+    await db.flush()
+
+    # No Organization in the identity map, exactly what the org-policy PUT does.
+    connection = _FakeConnection(row=("policy-only-org",))
+    org_config_changed(None, connection, org_config)
+
+    assert connection.executed
+    assert "policy-only-org" in sync_session._org_slugs_to_invalidate
+    assert 777 in sync_session._org_config_ids_to_invalidate
+
+
+@pytest.mark.asyncio
 async def test_register_cache_hooks_cover_fallback_queries_and_commit_warning(db, monkeypatch, caplog):
     sync_session = db.sync_session
 
@@ -403,14 +435,33 @@ def test_reload_module_covers_production_branch(monkeypatch, caplog):
     assert reloaded.is_testing is False
     assert reloaded.engine is not None
     sync_eng = reloaded.engine.sync_engine
-    assert (sync_eng, "connect") in engine_callbacks
     assert (sync_eng, "checkout") in engine_callbacks
     assert (sync_eng, "checkin") in engine_callbacks
 
-    # The callbacks just do logging.debug — invoke them to cover those branches.
-    engine_callbacks[(sync_eng, "connect")](None, None)
-    engine_callbacks[(sync_eng, "checkout")](None, None, None)
-    engine_callbacks[(sync_eng, "checkin")](None, None)
+    # Check-in stamps the connection; only a connection idle past the threshold
+    # is pinged on checkout, and a failed ping invalidates the pool.
+    checkin = engine_callbacks[(sync_eng, "checkin")]
+    checkout = engine_callbacks[(sync_eng, "checkout")]
+    pings = []
+    reloaded.engine.dialect = SimpleNamespace(do_ping=lambda conn: pings.append(conn) or True)
+
+    fresh = SimpleNamespace(info={})
+    checkout("conn", fresh, None)
+    checkin("conn", fresh)
+    assert "checked_in_at" in fresh.info
+    checkout("conn", fresh, None)
+    assert pings == []
+
+    idle = SimpleNamespace(info={"checked_in_at": 0.0})
+    checkout("conn", idle, None)
+    assert pings == ["conn"]
+
+    def _dead(conn):
+        raise OSError("connection reset")
+
+    reloaded.engine.dialect = SimpleNamespace(do_ping=_dead)
+    with pytest.raises(sa_exc.InvalidatePoolError):
+        checkout("conn", idle, None)
 
     # Reload with listen raising to cover the "Failed to register cache
     # invalidation hooks" warning path.
@@ -531,3 +582,52 @@ def test_pooler_url_uses_small_pool_and_logs(monkeypatch, caplog):
 
     assert received_kwargs.get("pool_size") == 5
     assert "connection pooler" in caplog.text
+
+
+def _capture_engine(received):
+    def capture_engine(url, *args, **kwargs):
+        received["url"] = url
+        received["kwargs"] = kwargs
+
+        class _FakeSyncEngine:
+            pass
+
+        class _E:
+            sync_engine = _FakeSyncEngine()
+
+        return _E()
+
+    return capture_engine
+
+
+def test_default_driver_is_asyncpg_with_unnamed_statements(monkeypatch):
+    monkeypatch.delenv("LEARNHOUSE_DB_DRIVER", raising=False)
+    received = {}
+    reloaded = _reload_with_url(monkeypatch, "postgresql://u:p@host:6543/db", _capture_engine(received))
+
+    assert reloaded._driver == "asyncpg"
+    assert received["url"] == "postgresql+asyncpg://u:p@host:6543/db"
+    assert received["kwargs"]["connect_args"]["statement_cache_size"] == 0
+
+
+def test_psycopg_driver_switch_rewrites_url_and_disables_prepares(monkeypatch, caplog):
+    """LEARNHOUSE_DB_DRIVER=psycopg wins over the driver in the URL and keeps
+    the pooler pool settings."""
+    monkeypatch.setenv("LEARNHOUSE_DB_DRIVER", "psycopg")
+    received = {}
+    with caplog.at_level(logging.INFO):
+        reloaded = _reload_with_url(
+            monkeypatch, "postgresql+asyncpg://u:p@host:6543/db", _capture_engine(received)
+        )
+
+    assert reloaded._driver == "psycopg"
+    assert received["url"] == "postgresql+psycopg://u:p@host:6543/db"
+    assert received["kwargs"]["connect_args"]["prepare_threshold"] is None
+    assert received["kwargs"]["pool_size"] == 5
+    assert "DB engine (psycopg): detected connection pooler" in caplog.text
+
+    # psycopg engines check the server TimeZone on every new connection.
+    seen = []
+    monkeypatch.setattr(reloaded, "warn_if_server_timezone_not_utc", lambda conn: seen.append(conn))
+    reloaded.check_server_timezone("conn", None)
+    assert seen == ["conn"]

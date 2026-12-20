@@ -112,6 +112,26 @@ WEBHOOK_EVENTS: dict[str, dict] = {
             "reason": "string",
         },
     },
+    "path_enrolled": {
+        "category": "Learning Progress",
+        "description": "Triggered when a user starts a learning path",
+        "data_schema": {
+            "user": {"user_uuid": "string", "email": "string", "username": "string"},
+            "path": {"path_uuid": "string", "name": "string"},
+        },
+    },
+    "path_completed": {
+        "category": "Learning Progress",
+        "description": (
+            "Triggered when a user finishes every required course of a learning "
+            "path. Carries the path certificate when the path awards one"
+        ),
+        "data_schema": {
+            "user": {"user_uuid": "string", "email": "string", "username": "string"},
+            "path": {"path_uuid": "string", "name": "string"},
+            "certificate": {"certificate_uuid": "string"},
+        },
+    },
     # ── User & access ────────────────────────────────────────────────
     "user_signed_up": {
         "category": "User & Access",
@@ -150,8 +170,10 @@ WEBHOOK_EVENTS: dict[str, dict] = {
         "data_schema": {
             "org_id": "integer",
             "emails": "list[string]",
-            "invite_code_uuid": "string",
             "invited_by": "string",
+            "role_uuid": "string",
+            "usergroup_ids": "list[integer]",
+            "course_uuids": "list[string]",
         },
     },
     "user_removed_from_org": {
@@ -160,6 +182,15 @@ WEBHOOK_EVENTS: dict[str, dict] = {
         "data_schema": {
             "user_id": "integer",
             "org_id": "integer",
+        },
+    },
+    "user_anonymized": {
+        "category": "User & Access",
+        "description": "Triggered when a user's personal data is erased through the Admin API (right to be forgotten)",
+        "data_schema": {
+            "user_id": "integer",
+            "anonymized_email": "string",
+            "api_tokens_revoked": "integer",
         },
     },
     # ── Course lifecycle ─────────────────────────────────────────────
@@ -369,9 +400,27 @@ WEBHOOK_EVENTS: dict[str, dict] = {
             "user_ids": "list[integer]",
         },
     },
+    "usergroup_users_removed": {
+        "category": "Groups",
+        "description": "Triggered when users are removed from a user group through the Admin API",
+        "data_schema": {
+            "usergroup_id": "integer",
+            "usergroup_uuid": "string",
+            "user_ids": "list[integer]",
+        },
+    },
     "usergroup_resources_added": {
         "category": "Groups",
         "description": "Triggered when resources are assigned to a user group",
+        "data_schema": {
+            "usergroup_id": "integer",
+            "usergroup_uuid": "string",
+            "resource_uuids": "list[string]",
+        },
+    },
+    "usergroup_resources_removed": {
+        "category": "Groups",
+        "description": "Triggered when resources are unassigned from a user group through the Admin API",
         "data_schema": {
             "usergroup_id": "integer",
             "usergroup_uuid": "string",
@@ -421,6 +470,50 @@ WEBHOOK_EVENTS: dict[str, dict] = {
             "payments_enabled": "boolean",
         },
     },
+    # ── Payments ─────────────────────────────────────────────────────
+    "payment_access_granted": {
+        "category": "Payments",
+        "description": "Triggered when someone gets access through an offer: a Stripe purchase, a free claim, or a grant from the dashboard or the API",
+        "data_schema": {
+            "user": {"user_uuid": "string", "email": "string", "username": "string"},
+            "offer": {"offer_uuid": "string", "name": "string"},
+            "access": {"access_uuid": "string", "status": "string", "source": "string"},
+        },
+    },
+    "payment_access_revoked": {
+        "category": "Payments",
+        "description": "Triggered when someone loses access to an offer: a cancelled subscription, a refund, a dispute, or a revoke",
+        "data_schema": {
+            "user": {"user_uuid": "string", "email": "string", "username": "string"},
+            "offer": {"offer_uuid": "string", "name": "string"},
+            "access": {"access_uuid": "string", "status": "string", "source": "string"},
+        },
+    },
+    # ── Newsletter ───────────────────────────────────────────────────
+    "newsletter_subscribed": {
+        "category": "Newsletter",
+        "description": "Triggered when an address joins a newsletter: a confirmed signup, a member opting in, an import, or a purchase",
+        "data_schema": {
+            "newsletter": {"newsletter_uuid": "string", "name": "string"},
+            "subscriber": {"subscriber_uuid": "string", "email": "string", "user_uuid": "string|null", "source": "string"},
+        },
+    },
+    "newsletter_unsubscribed": {
+        "category": "Newsletter",
+        "description": "Triggered when a subscriber leaves a newsletter: an unsubscribe, a bounce, a spam complaint, or an ended purchase",
+        "data_schema": {
+            "newsletter": {"newsletter_uuid": "string", "name": "string"},
+            "subscriber": {"subscriber_uuid": "string", "email": "string", "user_uuid": "string|null", "reason": "string"},
+        },
+    },
+    "newsletter_campaign_sent": {
+        "category": "Newsletter",
+        "description": "Triggered when a campaign has finished sending to its whole audience",
+        "data_schema": {
+            "newsletter": {"newsletter_uuid": "string", "name": "string"},
+            "campaign": {"campaign_uuid": "string", "subject": "string", "recipients": "integer", "sent": "integer", "skipped": "integer"},
+        },
+    },
 }
 
 
@@ -438,7 +531,7 @@ def validate_event_data(event_name: str, data: dict) -> None:
     """
     Check that *data* matches the ``data_schema`` registered for *event_name*.
 
-    Logs a warning on mismatch — never raises, so webhook delivery is not
+    Logs a warning on mismatch and never raises, so webhook delivery is not
     blocked by a schema drift bug.
     """
     event = WEBHOOK_EVENTS.get(event_name)

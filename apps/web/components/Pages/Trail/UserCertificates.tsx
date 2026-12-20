@@ -1,196 +1,199 @@
 'use client'
 
-import React from 'react'
+import React, { useState } from 'react'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { getUriWithOrg } from '@services/config/config'
-import { Award, ExternalLink, Calendar, Building } from 'lucide-react'
 import Link from 'next/link'
+import { ArrowRight, Medal, Trophy } from '@phosphor-icons/react'
+import { buttonClass, SegmentedControl } from '@components/Dashboard/Shared/DashKit/DashKit'
+// Play badges (EE): the OSS stub returns none and renders nothing.
+import { PlayBadgeGrids, usePlayBadgesToEarn, type TrailBadge } from '@ee/components/Plays/Trail/PlayTrail'
+import { TrailEmpty, TrailSection } from './trailUi'
 import { useQuery } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { getAllUserCertificates } from '@services/courses/certifications'
+import { useContentLanguage } from '@/hooks/useContentLanguage'
+import { asArray } from '@services/utils/ts/requests'
 import { useTranslation } from 'react-i18next'
-import { getCourseThumbnailMediaDirectory } from '@services/media/media'
+import CertificateCard from '@components/Objects/Certificates/CertificateCard'
+import { useMyPathCertificates } from '@/hooks/queries/usePaths'
+import { formatDate } from '@/lib/format'
 
 interface UserCertificatesProps {
   orgslug: string
+  /** Play badges, when the org has Plays and the API answered. */
+  badges?: TrailBadge[] | null
 }
 
-const UserCertificates: React.FC<UserCertificatesProps> = ({ orgslug }) => {
+type Filter = 'all' | 'certificates' | 'badges'
+
+type Entry = {
+  key: string
+  href: string
+  createdAt: string
+  subtitle: string
+  tag?: string
+  certificate: React.ComponentProps<typeof CertificateCard>['certificate']
+}
+
+/** Every certificate the learner earned in this org, course and path
+ * certificates together, newest first. */
+const UserCertificates: React.FC<UserCertificatesProps> = ({ orgslug, badges }) => {
   const { t, i18n } = useTranslation()
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
   const org = useOrg() as any
+  const pathsEnabled = org?.config?.config?.resolved_features?.paths?.enabled === true
+  const user = session?.data?.user
+  const learnerName = [user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.username
 
+  const contentLang = useContentLanguage()
   const { data: certificates, error, isLoading } = useQuery({
-    queryKey: queryKeys.certifications.detail(`user_all_${org?.id}`),
-    queryFn: () => getAllUserCertificates(org.id, access_token),
-    select: (res: any) => (Array.isArray(res) ? res : res?.data ?? []),
-    enabled: !!access_token && !!org?.id,
+    // Course names in the learner's content language (same key as the other list).
+    queryKey: [...queryKeys.certifications.detail(`user_all_${org?.id}`), contentLang.lang],
+    queryFn: () => getAllUserCertificates(org.id, access_token, contentLang.lang || undefined),
+    select: (res: any) => asArray(res),
+    enabled: !!access_token && !!org?.id && contentLang.ready,
     staleTime: 60_000,
   })
+  const { data: pathCertificates } = useMyPathCertificates(pathsEnabled)
+  const [filter, setFilter] = useState<Filter>('all')
 
-  const certificatesData: any[] = certificates ?? []
+  const entries: Entry[] = [
+    ...((certificates ?? []) as any[]).map((c) => {
+      const config = c.certification?.config || {}
+      return {
+        key: c.certificate_user.user_certification_uuid,
+        href: getUriWithOrg(orgslug, `/certificates/${c.certificate_user.user_certification_uuid}/verify`),
+        createdAt: c.certificate_user.created_at,
+        subtitle: c.course?.name,
+        tag: t('certificate.kind_course'),
+        certificate: {
+          certificationName: config.certification_name || c.course?.name,
+          certificationDescription: config.certification_description,
+          certificationType: config.certification_type,
+          certificatePattern: config.certificate_pattern,
+          certificateInstructor: config.certificate_instructor,
+          certificateId: c.certificate_user.user_certification_uuid,
+          awardedDate: formatDate(c.certificate_user.created_at, i18n.language, { dateStyle: 'long' }),
+          learnerName,
+        },
+      }
+    }),
+    ...(pathCertificates ?? [])
+      .filter((c) => c.org.org_uuid === org?.org_uuid)
+      .map((c) => {
+        const config = c.path.certificate_config || {}
+        return {
+          key: c.certificate.certificate_uuid,
+          href: getUriWithOrg(orgslug, `/paths/certificate/${c.certificate.certificate_uuid}`),
+          createdAt: c.certificate.created_at,
+          subtitle: c.path.name,
+          tag: t('paths.path'),
+          certificate: {
+            certificationName: config.certification_name || c.path.name,
+            certificationDescription: config.certification_description || c.path.description,
+            certificationType: config.certification_type || 'specialization',
+            certificatePattern: config.certificate_pattern,
+            certificateInstructor: config.certificate_instructor,
+            certificateId: c.certificate.certificate_uuid,
+            awardedDate: formatDate(c.certificate.created_at, i18n.language, { dateStyle: 'long' }),
+            learnerName,
+          },
+        }
+      }),
+  ].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+
+  const badgeList = (Array.isArray(badges) ? [...badges] : []).sort((a, b) => (a.awarded_at < b.awarded_at ? 1 : -1))
+  // The org's plays, only to list the badges still up for grabs.
+  const toEarn = usePlayBadgesToEarn({ orgId: org?.id, accessToken: access_token, earned: badges })
+  const total = entries.length + badgeList.length
+  const showFilter = entries.length > 0 && (badgeList.length > 0 || toEarn.length > 0)
+  const showCertificates = filter !== 'badges' && entries.length > 0
+  const showBadges = filter !== 'certificates'
+
+  const section = (body: React.ReactNode) => (
+    <TrailSection
+      id="trail-achievements"
+      icon={<Trophy size={18} />}
+      title={t('trail.achievements.title', 'Achievements')}
+      description={t('trail.achievements.description', 'Certificates from courses and paths, and badges from Plays.')}
+      count={total}
+      actions={
+        showFilter ? (
+          <SegmentedControl<Filter>
+            value={filter}
+            onChange={setFilter}
+            ariaLabel={t('trail.achievements.title', 'Achievements')}
+            options={[
+              { key: 'all', label: t('common.all', 'All') },
+              { key: 'certificates', label: t('trail.achievements.certificates', 'Certificates'), count: entries.length },
+              { key: 'badges', label: t('trail.achievements.badges', 'Badges'), count: badgeList.length },
+            ]}
+          />
+        ) : undefined
+      }
+    >
+      {body}
+    </TrailSection>
+  )
 
   if (isLoading) {
-    return (
-      <div className="flex flex-col space-y-2">
-        <div className="flex items-center gap-3 mb-2">
-          <div className="p-2 bg-yellow-50 rounded-lg">
-            <Award className="w-5 h-5 text-yellow-500" />
-          </div>
-          <h2 className="text-lg font-bold text-gray-900">{t('certificate.my_certificates')}</h2>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="bg-white rounded-xl nice-shadow overflow-hidden animate-pulse">
-              <div className="aspect-video bg-gray-100" />
-              <div className="p-3 space-y-2">
-                <div className="h-4 bg-gray-100 rounded w-3/4" />
-                <div className="h-3 bg-gray-100 rounded w-1/2" />
-              </div>
+    return section(
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        {[1, 2, 3, 4].map((i) => (
+          <div key={i} className="bg-white rounded-2xl nice-shadow overflow-hidden animate-pulse">
+            <div className="aspect-[1123/794] bg-neutral-100" />
+            <div className="p-3 space-y-2">
+              <div className="h-4 bg-neutral-100 rounded w-3/4" />
+              <div className="h-3 bg-neutral-100 rounded w-1/2" />
             </div>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  if (error && badgeList.length === 0) {
+    return section(<TrailEmpty icon={<Medal size={22} />} title={t('certificate.failed_load_certificates')} />)
+  }
+
+  if (total === 0 && toEarn.length === 0) {
+    return section(
+      <TrailEmpty
+        icon={<Medal size={22} />}
+        title={t('certificate.no_certificates_earned')}
+        description={t('certificate.complete_courses_to_earn')}
+        action={
+          <Link href={getUriWithOrg(orgslug, '/courses')} className={buttonClass('secondary', 'md', 'rounded-full! px-4')}>
+            {t('trail.start.button', 'Browse courses')}
+            <ArrowRight size={13} weight="bold" className="rtl:rotate-180" />
+          </Link>
+        }
+      />
+    )
+  }
+
+  return section(
+    <div className="space-y-6">
+      {showCertificates && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {entries.map((entry) => (
+            <CertificateCard
+              key={entry.key}
+              href={entry.href}
+              certificate={entry.certificate}
+              subtitle={entry.subtitle}
+              tag={entry.tag}
+              date={entry.certificate.awardedDate as string}
+            />
           ))}
         </div>
-      </div>
-    )
-  }
-
-  if (error) {
-    return (
-      <div className="flex flex-col space-y-2">
-        <div className="flex items-center gap-3 mb-2">
-          <div className="p-2 bg-yellow-50 rounded-lg">
-            <Award className="w-5 h-5 text-yellow-500" />
-          </div>
-          <h2 className="text-lg font-bold text-gray-900">{t('certificate.my_certificates')}</h2>
-        </div>
-        <div className="col-span-full flex flex-col justify-center items-center py-12 px-4 border-2 border-dashed border-gray-100 rounded-2xl bg-gray-50/30">
-          <div className="p-4 bg-white rounded-full nice-shadow mb-4">
-            <Award className="w-8 h-8 text-gray-300" strokeWidth={1.5} />
-          </div>
-          <p className="text-gray-500">{t('certificate.failed_load_certificates')}</p>
-        </div>
-      </div>
-    )
-  }
-
-  if (!certificatesData || certificatesData.length === 0) {
-    return (
-      <div className="flex flex-col space-y-2">
-        <div className="flex items-center gap-3 mb-2">
-          <div className="p-2 bg-yellow-50 rounded-lg">
-            <Award className="w-5 h-5 text-yellow-500" />
-          </div>
-          <h2 className="text-lg font-bold text-gray-900">{t('certificate.my_certificates')}</h2>
-        </div>
-        <div className="col-span-full flex flex-col justify-center items-center py-12 px-4 border-2 border-dashed border-gray-100 rounded-2xl bg-gray-50/30">
-          <div className="p-4 bg-white rounded-full nice-shadow mb-4">
-            <Award className="w-8 h-8 text-gray-300" strokeWidth={1.5} />
-          </div>
-          <h1 className="text-xl font-bold text-gray-600 mb-2">
-            {t('certificate.no_certificates_earned')}
-          </h1>
-          <p className="text-md text-gray-400 mb-6 text-center max-w-xs">
-            {t('certificate.complete_courses_to_earn')}
-          </p>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div className="flex flex-col space-y-2">
-      <div className="flex items-center gap-3 mb-2">
-        <div className="p-2 bg-yellow-50 rounded-lg">
-          <Award className="w-5 h-5 text-yellow-500" />
-        </div>
-        <h2 className="text-lg font-bold text-gray-900">{t('certificate.my_certificates')}</h2>
-        <span className="bg-yellow-100 text-yellow-800 text-xs font-medium px-2.5 py-0.5 rounded-full">
-          {certificatesData.length}
-        </span>
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-        {certificatesData.map((certificate: any) => {
-          const verificationLink = getUriWithOrg(orgslug, `/certificates/${certificate.certificate_user.user_certification_uuid}/verify`)
-          const awardedDate = new Date(certificate.certificate_user.created_at).toLocaleDateString(i18n.language === 'fr' ? 'fr-FR' : 'en-US', {
-            year: 'numeric',
-            month: 'long',
-            day: 'numeric'
-          })
-
-          return (
-            <div
-              key={certificate.certificate_user.user_certification_uuid}
-              className="group relative flex flex-col bg-white rounded-xl nice-shadow overflow-hidden w-full transition-all duration-300 hover:scale-[1.01]"
-            >
-              {/* Thumbnail */}
-              <Link
-                href={verificationLink}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block relative aspect-video overflow-hidden bg-gradient-to-br from-yellow-50 to-amber-100"
-              >
-                {certificate.course?.thumbnail_image && org?.org_uuid ? (
-                  <img
-                    src={getCourseThumbnailMediaDirectory(
-                      org.org_uuid,
-                      certificate.course.course_uuid,
-                      certificate.course.thumbnail_image
-                    )}
-                    alt={certificate.course.name}
-                    className="w-full h-full object-cover opacity-60"
-                  />
-                ) : null}
-                <div className="absolute inset-0 flex items-center justify-center">
-                  <div className="p-3 bg-white/90 backdrop-blur-sm rounded-full shadow-lg">
-                    <Award className="w-8 h-8 text-yellow-500" />
-                  </div>
-                </div>
-              </Link>
-
-              {/* Content */}
-              <div className="p-3 flex flex-col space-y-1.5">
-                <Link
-                  href={verificationLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-base font-bold text-gray-900 leading-tight hover:text-black transition-colors line-clamp-1"
-                >
-                  {certificate.certification.config.certification_name}
-                </Link>
-
-                <div className="flex items-center gap-1.5 text-xs text-gray-500">
-                  <Building className="w-3 h-3" />
-                  <span className="truncate">{certificate.course.name}</span>
-                </div>
-
-                <div className="pt-1.5 flex items-center justify-between border-t border-gray-100">
-                  <div className="flex items-center gap-1.5 text-gray-500">
-                    <Calendar size={12} />
-                    <span className="text-[10px] font-bold uppercase tracking-wider">
-                      {awardedDate}
-                    </span>
-                  </div>
-
-                  <Link
-                    href={verificationLink}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-600 hover:text-blue-700 uppercase tracking-wider"
-                  >
-                    {t('certificate.verify')}
-                    <ExternalLink className="w-3 h-3" />
-                  </Link>
-                </div>
-              </div>
-            </div>
-          )
-        })}
-      </div>
+      )}
+      {showBadges && <PlayBadgeGrids orgslug={orgslug} badges={badgeList} toEarn={toEarn} />}
     </div>
   )
 }
 
-export default UserCertificates 
+export default UserCertificates

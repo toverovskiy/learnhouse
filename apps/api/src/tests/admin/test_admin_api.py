@@ -8,12 +8,7 @@ Uses an in-memory SQLite database with real SQLModel tables.
 import pytest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
-from sqlmodel import SQLModel, select
-from sqlalchemy import JSON
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from sqlalchemy.pool import StaticPool
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlmodel import select
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -77,33 +72,20 @@ from src.services.admin.admin import (
 )
 
 
+# Admin API endpoints enforce the token's rights buckets; these fixtures exercise
+# the endpoints' own logic, so the token holds every bucket they check.
+FULL_ADMIN_API_RIGHTS = {
+    bucket: {
+        "action_create": True,
+        "action_read": True,
+        "action_update": True,
+        "action_delete": True,
+    }
+    for bucket in ("users", "roles", "courses", "certifications", "usergroups")
+}
+
+
 # ── Fixtures ────────────────────────────────────────────────────────────────
-
-
-@pytest.fixture
-async def engine():
-    # Replace JSONB columns with JSON before creating tables
-    for table in SQLModel.metadata.tables.values():
-        for col in table.columns:
-            if isinstance(col.type, JSONB):
-                col.type = JSON()
-
-    eng = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    async with eng.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
-    yield eng
-    await eng.dispose()
-
-
-@pytest.fixture
-async def db(engine):
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with factory() as session:
-        yield session
 
 
 @pytest.fixture
@@ -165,12 +147,45 @@ async def user(db, org):
 
 
 @pytest.fixture
+async def learner_user(db, org):
+    """A plain member, a legitimate magic-link target.
+
+    issue_magic_link refuses Admins, Maintainers and backoffice staff, the same rule
+    issue_user_token applies: a leaked API token must not be able to borrow an
+    elevated session. The `user` fixture is an Admin, so these tests need
+    somebody ordinary.
+    """
+    u = User(
+        id=77,
+        username="learner",
+        first_name="Lear",
+        last_name="Ner",
+        email="learner@example.com",
+        password="hashed",
+        user_uuid="user_learner77",
+    )
+    db.add(u)
+    await db.commit()
+    await db.refresh(u)
+
+    db.add(
+        UserOrganization(
+            user_id=u.id, org_id=org.id, role_id=4,
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        )
+    )
+    await db.commit()
+    return u
+
+
+@pytest.fixture
 def token_user(org, user):
     return APITokenUser(
         id=1,
         user_uuid="apitoken_test123",
         username="api_token",
         org_id=org.id,
+        rights=FULL_ADMIN_API_RIGHTS,
         token_name="Test Token",
         created_by_user_id=user.id,
     )
@@ -183,6 +198,7 @@ def other_org_token(other_org):
         user_uuid="apitoken_other456",
         username="api_token",
         org_id=other_org.id,
+        rights=FULL_ADMIN_API_RIGHTS,
         token_name="Other Org Token",
         created_by_user_id=99,
     )
@@ -353,7 +369,7 @@ async def second_user(db, org):
 
 @pytest.fixture
 async def org_admin_user(db, org):
-    """A user with the admin role in the org — required for last-admin tests."""
+    """A user with the admin role in the org, required for last-admin tests."""
     u = User(
         id=30,
         username="orgadmin",
@@ -412,7 +428,7 @@ async def usergroup(db, org):
 
 @pytest.fixture
 async def other_org_usergroup(db, other_org):
-    """A user group in a DIFFERENT org — used for cross-org tests."""
+    """A user group in a DIFFERENT org, used for cross-org tests."""
     group = UserGroup(
         id=2,
         name="Other Cohort",
@@ -430,7 +446,7 @@ async def other_org_usergroup(db, other_org):
 
 @pytest.fixture
 async def student_role(db, org):
-    """A student role in the test org — used for role-change tests."""
+    """A student role in the test org, used for role-change tests."""
     role = Role(
         id=4,
         name="Student",
@@ -535,7 +551,8 @@ class TestRequireApiToken:
         from src.db.users import AnonymousUser
         with pytest.raises(HTTPException) as exc:
             _require_api_token(AnonymousUser())
-        assert exc.value.status_code == 403
+        assert exc.value.status_code == 401
+        assert exc.value.headers == {"WWW-Authenticate": "Bearer"}
 
 
 class TestResolveOrgSlug:
@@ -655,8 +672,15 @@ class TestUnenrollUser:
     @patch("src.services.admin.admin.track", new_callable=AsyncMock)
     async def test_unenrolls_user(self, mock_track, token_user, user, course, db, mock_request):
         await enroll_user(mock_request, token_user, user.id, "course_test123", db)
+        mock_track.reset_mock()
         result = await unenroll_user(token_user, user.id, "course_test123", db)
         assert result["detail"] == "User unenrolled successfully"
+        mock_track.assert_awaited_once_with(
+            event_name="course_left",
+            org_id=token_user.org_id,
+            user_id=user.id,
+            properties={"course_uuid": "course_test123"},
+        )
 
     @patch("src.services.admin.admin.track", new_callable=AsyncMock)
     async def test_unenrolls_user_and_removes_steps(self, mock_track, token_user, user, course, db, mock_request):
@@ -805,7 +829,11 @@ class TestCompleteCourse:
     async def test_no_activities(self, mock_track, mock_cert, token_user, user, course, db, mock_request):
         result = await complete_course(mock_request, token_user, user.id, "course_test123", db)
         assert result["completed_count"] == 0
-        assert result["detail"] == "No activities in course"
+        assert result["total_activities"] == 0
+        assert result["course_completed"] is False
+        # The router's response model must accept the empty-course result.
+        from src.routers.admin import CourseCompletionResponse
+        CourseCompletionResponse(**result)
         mock_cert.assert_not_awaited()
         mock_track.assert_not_awaited()
 
@@ -1057,17 +1085,52 @@ class TestGetUserCertificates:
 
 class TestIssueUserToken:
 
+    @pytest.fixture
+    def reader_token(self, token_user):
+        """Impersonation needs the token to actually hold users.action_update."""
+        token_user.rights = {"users": {"action_read": True, "action_update": True}}
+        return token_user
+
+    @pytest.fixture
+    async def member(self, org, db):
+        """A non-privileged target; admins/maintainers cannot be impersonated."""
+        u = User(
+            id=77,
+            username="member",
+            first_name="Mem",
+            last_name="Ber",
+            email="member@example.com",
+            password="hashed",
+            user_uuid="user_member77",
+        )
+        db.add(u)
+        await db.commit()
+        await db.refresh(u)
+        db.add(UserOrganization(
+            user_id=u.id, org_id=org.id, role_id=4,
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        ))
+        await db.commit()
+        return u
+
+    @patch("src.services.auth.session.track", new_callable=AsyncMock)
     @patch("src.services.admin.admin.create_access_token", return_value="jwt_test_token")
-    async def test_issues_token(self, mock_create, token_user, user, db):
-        result = await issue_user_token(token_user, user.id, db)
+    async def test_issues_token(self, mock_create, mock_track, reader_token, member, db):
+        result = await issue_user_token(reader_token, member.id, db)
+        mock_track.assert_awaited_once_with(
+            event_name="user_logged_in",
+            org_id=reader_token.org_id,
+            user_id=member.id,
+            properties={"login_method": "token_exchange"},
+        )
         assert result["access_token"] == "jwt_test_token"
         assert result["token_type"] == "bearer"
-        assert result["user_id"] == user.id
-        assert result["user_uuid"] == user.user_uuid
+        assert result["user_id"] == member.id
+        assert result["user_uuid"] == member.user_uuid
 
-    async def test_user_not_found(self, token_user, db):
+    async def test_user_not_found(self, reader_token, db):
         with pytest.raises(HTTPException) as exc:
-            await issue_user_token(token_user, 9999, db)
+            await issue_user_token(reader_token, 9999, db)
         assert exc.value.status_code == 404
 
     async def test_user_not_in_org(self, token_user, other_org, db):
@@ -1125,6 +1188,12 @@ class TestProvisionUser:
         assert membership.role_id == 4
         mock_admin_side_effects["check_limits_with_usage"].assert_called_once()
         mock_admin_side_effects["increase_feature_usage"].assert_called_once()
+        mock_admin_side_effects["track"].assert_any_await(
+            event_name="user_joined_org",
+            org_id=token_user.org_id,
+            user_id=result.id,
+            properties={"join_method": "admin_api"},
+        )
 
     async def test_dashboard_role_provision_enforces_admin_seat(
         self, token_user, student_role, mock_request, db, mock_admin_side_effects
@@ -1155,13 +1224,10 @@ class TestProvisionUser:
                 first_name="", last_name="", password=None, role_id=4,
                 request=mock_request, db_session=db,
             )
-        assert exc.value.status_code == 400
-        assert "in this organization" in exc.value.detail
+        assert exc.value.status_code == 409
 
-    async def test_existing_user_in_other_org_is_attached(self, token_user, other_org, student_role, mock_request, db, mock_admin_side_effects):
-        # Seed a user that exists ONLY in another org → simulates the orphan case
-        # the original bug created. provision_user should attach them to the
-        # caller's org instead of failing.
+    async def test_existing_user_in_other_org_is_refused(self, token_user, other_org, student_role, mock_request, db, mock_admin_side_effects):
+        # A token must not claim someone else's global account into its org.
         foreign = User(
             id=42,
             username="foreign",
@@ -1179,30 +1245,27 @@ class TestProvisionUser:
         ))
         await db.commit()
 
-        result = await provision_user(
-            token_user=token_user,
-            email="foreign@example.com",
-            username="ignored_username",
-            first_name="ignored", last_name="ignored",
-            password=None, role_id=4,
-            request=mock_request, db_session=db,
-        )
-        # Same underlying user, now linked to the caller's org
-        assert result.id == foreign.id
+        with pytest.raises(HTTPException) as exc:
+            await provision_user(
+                token_user=token_user,
+                email="foreign@example.com",
+                username="ignored_username",
+                first_name="ignored", last_name="ignored",
+                password=None, role_id=4,
+                request=mock_request, db_session=db,
+            )
+        assert exc.value.status_code == 409
         membership = (await db.execute(
             select(UserOrganization).where(
                 UserOrganization.user_id == foreign.id,
                 UserOrganization.org_id == token_user.org_id,
             )
         )).scalars().first()
-        assert membership is not None
-        assert membership.role_id == 4
-        mock_admin_side_effects["increase_feature_usage"].assert_called_once()
+        assert membership is None
+        mock_admin_side_effects["increase_feature_usage"].assert_not_called()
 
-    async def test_orphan_user_is_attached(self, token_user, student_role, mock_request, db, mock_admin_side_effects):
-        # An orphan user (in users table, no UserOrganization anywhere)
-        # — created by the pre-fix bug — should be recoverable by re-calling
-        # provision_user with the same email.
+    async def test_orgless_user_is_refused(self, token_user, student_role, mock_request, db, mock_admin_side_effects):
+        # An account with no org (e.g. a platform signup) is still someone's.
         orphan = User(
             id=99,
             username="orphan",
@@ -1214,21 +1277,15 @@ class TestProvisionUser:
         db.add(orphan)
         await db.commit()
 
-        result = await provision_user(
-            token_user=token_user,
-            email="orphan@example.com",
-            username="newname",
-            first_name="", last_name="", password=None, role_id=4,
-            request=mock_request, db_session=db,
-        )
-        assert result.id == orphan.id
-        membership = (await db.execute(
-            select(UserOrganization).where(
-                UserOrganization.user_id == orphan.id,
-                UserOrganization.org_id == token_user.org_id,
+        with pytest.raises(HTTPException) as exc:
+            await provision_user(
+                token_user=token_user,
+                email="orphan@example.com",
+                username="newname",
+                first_name="", last_name="", password=None, role_id=4,
+                request=mock_request, db_session=db,
             )
-        )).scalars().first()
-        assert membership is not None
+        assert exc.value.status_code == 409
 
     async def test_duplicate_username_rejected(self, token_user, user, student_role, mock_request, db, mock_admin_side_effects):
         with pytest.raises(HTTPException) as exc:
@@ -1269,7 +1326,7 @@ class TestProvisionUser:
         assert exc.value.status_code == 403
 
     async def test_unknown_role_rejected(self, token_user, mock_request, db, mock_admin_side_effects):
-        # No role with id=999 exists — must 400 before any user record is created.
+        # No role with id=999 exists, so this must 400 before any user record is created.
         with pytest.raises(HTTPException) as exc:
             await provision_user(
                 token_user=token_user,
@@ -1382,7 +1439,7 @@ class TestProvisionUser:
 
     async def test_creator_no_longer_member_rejected(self, token_user, user, student_role, mock_request, db, mock_admin_side_effects):
         # If the user who created the token is no longer a member of the org,
-        # the token can't be used to provision anyone — even into a low-priv role.
+        # the token can't be used to provision anyone, even into a low-priv role.
         creator_membership = (await db.execute(
             select(UserOrganization).where(
                 UserOrganization.user_id == token_user.created_by_user_id,
@@ -1407,7 +1464,7 @@ class TestProvisionUser:
 
     async def test_creator_privilege_cap_rejects_higher_role(self, token_user, user, mock_request, db, mock_admin_side_effects):
         # Demote the token creator to role 4 (User), then attempt to grant role 3
-        # (Instructor — higher privilege). Must be rejected by the creator-cap layer.
+        # (Instructor, higher privilege). Must be rejected by the creator-cap layer.
         creator_membership = (await db.execute(
             select(UserOrganization).where(
                 UserOrganization.user_id == token_user.created_by_user_id,
@@ -1519,6 +1576,11 @@ class TestRemoveUserFromOrg:
     async def test_removes_membership(self, token_user, second_user, db, mock_admin_side_effects):
         result = await remove_user_from_org_admin(token_user, second_user.id, db)
         assert result["detail"] == "User removed from org"
+        mock_admin_side_effects["track"].assert_awaited_once_with(
+            event_name="user_removed_from_org",
+            org_id=token_user.org_id,
+            user_id=second_user.id,
+        )
 
         membership = (await db.execute(
             select(UserOrganization).where(
@@ -1537,12 +1599,14 @@ class TestRemoveUserFromOrg:
             user_uuid="apitoken_admin",
             username="api_token",
             org_id=org.id,
+            rights=FULL_ADMIN_API_RIGHTS,
             token_name="Admin Token",
             created_by_user_id=org_admin_user.id,
         )
         with pytest.raises(HTTPException) as exc:
             await remove_user_from_org_admin(admin_token, org_admin_user.id, db)
-        assert exc.value.status_code == 400
+        # Admin targets are refused outright, before the last-admin guard.
+        assert exc.value.status_code == 403
 
     async def test_user_not_in_org(self, token_user, db, mock_admin_side_effects):
         with pytest.raises(HTTPException) as exc:
@@ -1588,12 +1652,12 @@ class TestGetUserByEmail:
 
 class TestIssueMagicLink:
 
-    @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
+    @patch("src.services.admin.admin.get_org_signup_base_url", new_callable=AsyncMock, return_value="https://academy.example.com")
     @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_abc")
-    async def test_issues_link(self, mock_create, mock_base_url, token_user, user, mock_request, db):
+    async def test_issues_link(self, mock_create, mock_org_base, token_user, learner_user, mock_request, db):
         result = await issue_magic_link(
             token_user=token_user,
-            user_id=user.id,
+            user_id=learner_user.id,
             redirect_to="/course/foo",
             ttl_seconds=300,
             org_slug="test-org",
@@ -1601,19 +1665,32 @@ class TestIssueMagicLink:
             db_session=db,
         )
         assert result["token"] == "magic_jwt_abc"
-        # URL should use frontend origin and include the /api/v1 prefix
-        assert result["url"] == "https://myorg.example.com/api/v1/admin/test-org/auth/magic-consume?token=magic_jwt_abc"
+        # The link opens the redeeming page on the org's own site, not the API.
+        assert result["url"] == "https://academy.example.com/auth/magic?token=magic_jwt_abc&next=%2Fcourse%2Ffoo"
         assert "expires_at" in result
+        # Built for the token's org, so a custom domain wins over the request host.
+        assert mock_org_base.call_args.kwargs["org_id"] == token_user.org_id
 
         call_kwargs = mock_create.call_args.kwargs
         assert call_kwargs["data"]["purpose"] == "magic_link"
         assert call_kwargs["data"]["redirect_to"] == "/course/foo"
+        assert call_kwargs["data"]["jti"]
+
+    @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
+    @patch("src.services.admin.admin.get_org_signup_base_url", new_callable=AsyncMock, return_value="")
+    @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_abc")
+    async def test_falls_back_to_request_host_without_org_site(self, _create, _org_base, _base, token_user, learner_user, mock_request, db):
+        result = await issue_magic_link(
+            token_user=token_user, user_id=learner_user.id, redirect_to=None,
+            ttl_seconds=300, org_slug="test-org", request=mock_request, db_session=db,
+        )
+        assert result["url"] == "https://myorg.example.com/auth/magic?token=magic_jwt_abc"
 
     @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
     @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_clamp")
-    async def test_ttl_clamped_low(self, mock_create, mock_base_url, token_user, user, mock_request, db):
+    async def test_ttl_clamped_low(self, mock_create, mock_base_url, token_user, learner_user, mock_request, db):
         await issue_magic_link(
-            token_user=token_user, user_id=user.id, redirect_to=None,
+            token_user=token_user, user_id=learner_user.id, redirect_to=None,
             ttl_seconds=10,
             org_slug="test-org", request=mock_request, db_session=db,
         )
@@ -1622,9 +1699,9 @@ class TestIssueMagicLink:
 
     @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
     @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_clamp")
-    async def test_ttl_clamped_high(self, mock_create, mock_base_url, token_user, user, mock_request, db):
+    async def test_ttl_clamped_high(self, mock_create, mock_base_url, token_user, learner_user, mock_request, db):
         await issue_magic_link(
-            token_user=token_user, user_id=user.id, redirect_to=None,
+            token_user=token_user, user_id=learner_user.id, redirect_to=None,
             ttl_seconds=10000,
             org_slug="test-org", request=mock_request, db_session=db,
         )
@@ -1642,10 +1719,10 @@ class TestIssueMagicLink:
 
     @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
     @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_x")
-    async def test_rejects_absolute_redirect(self, mock_create, mock_base_url, token_user, user, mock_request, db):
+    async def test_rejects_absolute_redirect(self, mock_create, mock_base_url, token_user, learner_user, mock_request, db):
         with pytest.raises(HTTPException) as exc:
             await issue_magic_link(
-                token_user=token_user, user_id=user.id,
+                token_user=token_user, user_id=learner_user.id,
                 redirect_to="https://evil.com/phish",
                 ttl_seconds=300, org_slug="test-org",
                 request=mock_request, db_session=db,
@@ -1654,10 +1731,10 @@ class TestIssueMagicLink:
 
     @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
     @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_x")
-    async def test_rejects_protocol_relative_redirect(self, mock_create, mock_base_url, token_user, user, mock_request, db):
+    async def test_rejects_protocol_relative_redirect(self, mock_create, mock_base_url, token_user, learner_user, mock_request, db):
         with pytest.raises(HTTPException) as exc:
             await issue_magic_link(
-                token_user=token_user, user_id=user.id,
+                token_user=token_user, user_id=learner_user.id,
                 redirect_to="//evil.com/phish",
                 ttl_seconds=300, org_slug="test-org",
                 request=mock_request, db_session=db,
@@ -1666,10 +1743,10 @@ class TestIssueMagicLink:
 
     @patch("src.services.admin.admin.get_base_url_from_request", return_value="https://myorg.example.com")
     @patch("src.services.admin.admin.create_access_token", return_value="magic_jwt_x")
-    async def test_rejects_non_slash_redirect(self, mock_create, mock_base_url, token_user, user, mock_request, db):
+    async def test_rejects_non_slash_redirect(self, mock_create, mock_base_url, token_user, learner_user, mock_request, db):
         with pytest.raises(HTTPException) as exc:
             await issue_magic_link(
-                token_user=token_user, user_id=user.id,
+                token_user=token_user, user_id=learner_user.id,
                 redirect_to="course/foo",  # missing leading slash
                 ttl_seconds=300, org_slug="test-org",
                 request=mock_request, db_session=db,
@@ -1677,24 +1754,87 @@ class TestIssueMagicLink:
         assert exc.value.status_code == 400
 
 
+    async def test_refuses_to_link_into_an_admin_account(
+        self, token_user, user, mock_request, db
+    ):
+        """Consuming a magic link mints a full session for the target.
+
+        Leaving the impersonation check off here made this route a way around
+        the rule rather than a variation on it: a token barred from issuing a
+        session for an Admin directly could mail itself one instead.
+        """
+        with pytest.raises(HTTPException) as exc:
+            await issue_magic_link(
+                token_user=token_user,
+                user_id=user.id,
+                redirect_to=None,
+                ttl_seconds=300,
+                org_slug="test-org",
+                request=mock_request,
+                db_session=db,
+            )
+        assert exc.value.status_code == 403
+
+
 class TestMagicLinkConsume:
 
-    @patch("src.services.admin.admin.create_refresh_token", return_value="refresh_consumed")
-    @patch("src.services.admin.admin.create_access_token", return_value="access_consumed")
-    async def test_valid_token(self, mock_access, mock_refresh, token_user, user, db):
+    # Session minting now happens inside issue_session_or_challenge, so the
+    # patch targets follow it there.
+    @patch("src.services.auth.session.create_refresh_token", return_value="refresh_consumed")
+    @patch("src.services.auth.session.create_access_token", return_value="access_consumed")
+    async def test_valid_token(self, mock_access, mock_refresh, token_user, learner_user, db):
         with patch("src.security.auth.decode_jwt") as mock_decode:
             mock_decode.return_value = {
-                "sub": user.email,
+                "sub": learner_user.email,
                 "purpose": "magic_link",
+                "type": "access",
+                "jti": "test-jti",
+                "exp": 4102444800,
                 "org_id": token_user.org_id,
                 "redirect_to": "/course/bar",
             }
-            consumed_user, access, refresh, redirect = await consume_magic_link_token(
+            consumed_user, access, refresh, redirect, mfa_token = await consume_magic_link_token(
                 token="fake_token", db_session=db,
             )
-        assert consumed_user.id == user.id
+        assert consumed_user.id == learner_user.id
         assert access == "access_consumed"
         assert refresh == "refresh_consumed"
+        assert redirect == "/course/bar"
+        assert mfa_token is None
+
+    @patch("src.services.auth.session.create_access_token", return_value="unused")
+    async def test_enrolled_user_gets_challenge_not_session(self, mock_access, token_user, learner_user, db):
+        """A magic link for a 2FA-enabled user must not mint a session."""
+        from datetime import datetime as _dt
+        from src.db.user_mfa import UserMFA
+
+        db.add(
+            UserMFA(
+                user_id=learner_user.id,
+                secret_encrypted="ciphertext",
+                confirmed_at=str(_dt.now()),
+                creation_date=str(_dt.now()),
+                update_date=str(_dt.now()),
+            )
+        )
+        await db.commit()
+
+        with patch("src.security.auth.decode_jwt") as mock_decode:
+            mock_decode.return_value = {
+                "sub": learner_user.email,
+                "purpose": "magic_link",
+                "type": "access",
+                "jti": "test-jti",
+                "exp": 4102444800,
+                "org_id": token_user.org_id,
+                "redirect_to": "/course/bar",
+            }
+            _u, access, refresh, redirect, mfa_token = await consume_magic_link_token(
+                token="fake_token", db_session=db,
+            )
+        assert access is None
+        assert refresh is None
+        assert mfa_token is not None
         assert redirect == "/course/bar"
 
     async def test_invalid_token(self, db):
@@ -1703,18 +1843,70 @@ class TestMagicLinkConsume:
                 await consume_magic_link_token(token="bogus", db_session=db)
             assert exc.value.status_code == 401
 
-    async def test_wrong_purpose(self, user, db):
+    async def test_token_without_jti_rejected(self, token_user, learner_user, db):
+        """Every issued link has a jti; one without it is incomplete, not exempt."""
         with patch("src.security.auth.decode_jwt") as mock_decode:
-            mock_decode.return_value = {"sub": user.email, "purpose": "other"}
+            mock_decode.return_value = {
+                "sub": learner_user.email,
+                "purpose": "magic_link",
+                "type": "access",
+                "exp": 4102444800,
+                "org_id": token_user.org_id,
+            }
             with pytest.raises(HTTPException) as exc:
                 await consume_magic_link_token(token="t", db_session=db)
-            assert exc.value.status_code == 410
+        assert exc.value.status_code == 410
 
-    async def test_user_no_longer_member(self, user, other_org, db):
+    @patch("src.services.auth.session.create_refresh_token", return_value="r")
+    @patch("src.services.auth.session.create_access_token", return_value="a")
+    async def test_second_use_rejected(self, _a, _r, token_user, learner_user, db):
+        with patch("src.security.auth.decode_jwt") as mock_decode:
+            mock_decode.return_value = {
+                "sub": learner_user.email,
+                "purpose": "magic_link",
+                "type": "access",
+                "jti": "test-jti",
+                "exp": 4102444800,
+                "org_id": token_user.org_id,
+            }
+            await consume_magic_link_token(token="t", db_session=db)
+            with pytest.raises(HTTPException) as exc:
+                await consume_magic_link_token(token="t", db_session=db)
+        assert exc.value.status_code == 410
+        assert exc.value.detail["code"] == "MAGIC_LINK_USED"
+
+    async def test_admin_target_refused_at_redemption(self, token_user, user, db):
+        """A link for someone the token may no longer sign in (here an org
+        Admin, e.g. promoted after the link was issued) is refused on click."""
         with patch("src.security.auth.decode_jwt") as mock_decode:
             mock_decode.return_value = {
                 "sub": user.email,
                 "purpose": "magic_link",
+                "type": "access",
+                "jti": "test-jti",
+                "exp": 4102444800,
+                "org_id": token_user.org_id,
+            }
+            with pytest.raises(HTTPException) as exc:
+                await consume_magic_link_token(token="t", db_session=db)
+        assert exc.value.status_code == 410
+        assert exc.value.detail["code"] == "MAGIC_LINK_INVALID"
+
+    async def test_wrong_purpose(self, learner_user, db):
+        with patch("src.security.auth.decode_jwt") as mock_decode:
+            mock_decode.return_value = {"sub": learner_user.email, "purpose": "other"}
+            with pytest.raises(HTTPException) as exc:
+                await consume_magic_link_token(token="t", db_session=db)
+            assert exc.value.status_code == 410
+
+    async def test_user_no_longer_member(self, learner_user, other_org, db):
+        with patch("src.security.auth.decode_jwt") as mock_decode:
+            mock_decode.return_value = {
+                "sub": learner_user.email,
+                "purpose": "magic_link",
+                "type": "access",
+                "jti": "test-jti",
+                "exp": 4102444800,
                 "org_id": other_org.id,  # user is not in other_org
                 "redirect_to": "",
             }
@@ -1722,21 +1914,78 @@ class TestMagicLinkConsume:
                 await consume_magic_link_token(token="t", db_session=db)
             assert exc.value.status_code == 410
 
-    @patch("src.services.admin.admin.create_refresh_token", return_value="refresh_x")
-    @patch("src.services.admin.admin.create_access_token", return_value="access_x")
-    async def test_sanitizes_bad_redirect_to_default(self, mock_access, mock_refresh, token_user, user, db):
+    # Session minting moved into issue_session_or_challenge, so the token
+    # factories are patched there, not on the admin module.
+    @patch("src.services.auth.session.create_refresh_token", return_value="refresh_x")
+    @patch("src.services.auth.session.create_access_token", return_value="access_x")
+    async def test_sanitizes_bad_redirect_to_default(self, mock_access, mock_refresh, token_user, learner_user, db):
         """An older token might have an unvalidated redirect_to. Consume must not honor an absolute URL."""
         with patch("src.security.auth.decode_jwt") as mock_decode:
             mock_decode.return_value = {
-                "sub": user.email,
+                "sub": learner_user.email,
                 "purpose": "magic_link",
+                "type": "access",
+                "jti": "test-jti",
+                "exp": 4102444800,
                 "org_id": token_user.org_id,
                 "redirect_to": "https://evil.com/phish",
             }
-            _user, _a, _r, redirect = await consume_magic_link_token(
+            _user, _a, _r, redirect, _mfa = await consume_magic_link_token(
                 token="t", db_session=db,
             )
         assert redirect is None  # falls through to "/" in the router
+
+
+class TestLegacyConsumeForwarding:
+    """Links in the older API form are forwarded, unspent, to the redeeming page."""
+
+    def _link(self, org_id, **extra):
+        from datetime import timedelta
+        from src.security.auth import create_access_token
+
+        data = {"sub": "a@b.co", "purpose": "magic_link", "org_id": org_id, "jti": "j", **extra}
+        return create_access_token(data=data, expires_delta=timedelta(minutes=5))
+
+    @patch("src.services.admin.admin.get_org_signup_base_url", new_callable=AsyncMock, return_value="https://academy.example.com")
+    async def test_forwards_to_org_site_with_redirect(self, mock_base, token_user, mock_request, db):
+        from src.services.admin.admin import magic_link_landing_url_for_token
+
+        token = self._link(token_user.org_id, redirect_to="/course/x")
+        url = await magic_link_landing_url_for_token(token, "ignored-slug", mock_request, db)
+        assert url == f"https://academy.example.com/auth/magic?token={token}&next=%2Fcourse%2Fx"
+        assert mock_base.call_args.kwargs["org_id"] == token_user.org_id
+
+    @patch("src.services.admin.admin.get_org_signup_base_url", new_callable=AsyncMock, return_value="https://academy.example.com")
+    async def test_drops_unsafe_redirect(self, _base, token_user, mock_request, db):
+        from src.services.admin.admin import magic_link_landing_url_for_token
+
+        token = self._link(token_user.org_id, redirect_to="https://evil.example/x")
+        url = await magic_link_landing_url_for_token(token, "x", mock_request, db)
+        assert "next=" not in url
+
+    @patch("src.services.admin.admin.get_org_signup_base_url", new_callable=AsyncMock, return_value="https://academy.example.com")
+    async def test_unverifiable_token_uses_url_slug(self, mock_base, org, mock_request, db):
+        from src.services.admin.admin import magic_link_landing_url_for_token
+
+        url = await magic_link_landing_url_for_token("garbage", org.slug, mock_request, db)
+        assert url == "https://academy.example.com/auth/magic?token=garbage"
+        assert mock_base.call_args.kwargs["org_id"] == org.id
+
+    @patch("src.services.email.utils.get_platform_base_url", return_value="https://platform.example.com")
+    async def test_unknown_org_lands_on_the_platform(self, _platform, mock_request, db):
+        from src.services.admin.admin import magic_link_landing_url_for_token
+
+        url = await magic_link_landing_url_for_token("garbage", "no-such-org", mock_request, db)
+        assert url == "https://platform.example.com/auth/magic?token=garbage"
+
+    @patch("src.services.email.utils.get_platform_base_url", return_value="https://platform.example.com")
+    async def test_valid_link_never_borrows_the_url_slug(self, _platform, org, mock_request, db):
+        # A link whose org is gone must not be sent to whichever org the URL names.
+        from src.services.admin.admin import magic_link_landing_url_for_token
+
+        token = self._link(987654)
+        url = await magic_link_landing_url_for_token(token, org.slug, mock_request, db)
+        assert url.startswith("https://platform.example.com/auth/magic?token=")
 
 
 # ── Bulk enroll tests ───────────────────────────────────────────────────────
@@ -1767,13 +2016,25 @@ class TestBulkEnroll:
             token_user=token_user, course_uuid=course.course_uuid,
             user_ids=[user.id], request=mock_request, db_session=db,
         )
-        # Second enroll — should be flagged as already_enrolled
+        # Second enroll should be flagged as already_enrolled
         result = await bulk_enroll_users(
             token_user=token_user, course_uuid=course.course_uuid,
             user_ids=[user.id], request=mock_request, db_session=db,
         )
         assert result["enrolled"] == []
         assert result["already_enrolled"] == [user.id]
+
+    async def test_reuses_an_existing_trail(self, token_user, user, course, mock_request, db, mock_admin_side_effects):
+        from src.services.trail.trail import get_or_create_trail
+
+        trail = await get_or_create_trail(db, token_user.org_id, user.id)
+        result = await bulk_enroll_users(
+            token_user=token_user, course_uuid=course.course_uuid,
+            user_ids=[user.id], request=mock_request, db_session=db,
+        )
+        assert result["enrolled"] == [user.id]
+        run = (await db.execute(select(TrailRun).where(TrailRun.course_id == course.id))).scalars().one()
+        assert run.trail_id == trail.id
 
     async def test_non_member_skipped(self, token_user, course, mock_request, db, mock_admin_side_effects):
         result = await bulk_enroll_users(
@@ -1968,6 +2229,12 @@ class TestRevokeCertificate:
             db_session=db,
         )
         assert result["detail"] == "Certificate revoked"
+        mock_admin_side_effects["track"].assert_any_await(
+            event_name="certificate_revoked",
+            org_id=token_user.org_id,
+            user_id=user.id,
+            properties={"course_uuid": course.course_uuid},
+        )
 
         remaining = (await db.execute(
             select(CertificateUser).where(
@@ -2025,11 +2292,59 @@ class TestUserGroupMembers:
         )).scalars().first()
         assert row is None
 
-    async def test_remove_non_member(self, token_user, user, usergroup, db, mock_admin_side_effects):
+    async def test_remove_non_member_is_idempotent(self, token_user, user, usergroup, db, mock_admin_side_effects):
+        # Integrations retry: removing someone who is not there is a 200.
+        result = await remove_usergroup_member(
+            token_user, usergroup.usergroup_uuid, user.id, db
+        )
+        assert result["status"] == "absent"
+        mock_admin_side_effects["dispatch_webhooks"].assert_not_awaited()
+
+    async def test_add_and_remove_use_the_membership_model(
+        self, token_user, user, usergroup, db, mock_admin_side_effects
+    ):
+        result = await add_usergroup_member(token_user, usergroup.usergroup_uuid, user.id, db)
+        assert result["status"] == "added"
+        row = (await db.execute(select(UserGroupUser).where(
+            UserGroupUser.usergroup_id == usergroup.id, UserGroupUser.user_id == user.id,
+        ))).scalars().first()
+        assert row.sources == ["manual"]
+        webhooks = mock_admin_side_effects["dispatch_webhooks"]
+        assert webhooks.await_args.kwargs["event_name"] == "usergroup_users_added"
+        result = await remove_usergroup_member(token_user, usergroup.usergroup_uuid, user.id, db)
+        assert result["status"] == "removed"
+        assert webhooks.await_args.kwargs["event_name"] == "usergroup_users_removed"
+
+    async def test_rule_member_is_kept_on_remove_and_gains_manual_on_add(
+        self, token_user, user, usergroup, db, mock_admin_side_effects
+    ):
+        """A member through the group's rules: removal only drops the direct
+        reasons (the sync would otherwise bring them back), and adding by hand
+        records the manual reason without a 'joined' webhook."""
+        now = str(datetime.now())
+        db.add(UserGroupUser(
+            usergroup_id=usergroup.id, user_id=user.id, org_id=usergroup.org_id,
+            creation_date=now, update_date=now, sources=["rule"],
+        ))
+        await db.commit()
+        webhooks = mock_admin_side_effects["dispatch_webhooks"]
+
+        result = await add_usergroup_member(token_user, usergroup.usergroup_uuid, user.id, db)
+        assert result["status"] == "source_added"
+        webhooks.assert_not_awaited()
+
+        result = await remove_usergroup_member(token_user, usergroup.usergroup_uuid, user.id, db)
+        assert result["status"] == "kept"
+        assert result["sources"] == ["rule"]
+        webhooks.assert_not_awaited()
+        row = (await db.execute(select(UserGroupUser).where(
+            UserGroupUser.usergroup_id == usergroup.id, UserGroupUser.user_id == user.id,
+        ))).scalars().first()
+        assert row is not None and row.sources == ["rule"]
+
+    async def test_remove_unknown_group_is_404(self, token_user, user, db, mock_admin_side_effects):
         with pytest.raises(HTTPException) as exc:
-            await remove_usergroup_member(
-                token_user, usergroup.usergroup_uuid, user.id, db
-            )
+            await remove_usergroup_member(token_user, "usergroup_missing", user.id, db)
         assert exc.value.status_code == 404
 
     async def test_cross_org_group_blocked(self, token_user, user, other_org_usergroup, db, mock_admin_side_effects):
@@ -2045,33 +2360,33 @@ class TestUserGroupMembers:
 
 class TestUpdateUserProfile:
 
-    async def test_updates_fields(self, token_user, user, db):
+    async def test_updates_fields(self, token_user, learner_user, db):
         result = await update_user_profile(
-            token_user, user.id,
+            token_user, learner_user.id,
             {"first_name": "Updated", "bio": "New bio"},
             db,
         )
         assert result.first_name == "Updated"
         assert result.bio == "New bio"
 
-    async def test_partial_update_preserves_other_fields(self, token_user, user, db):
-        original_email = user.email
-        await update_user_profile(token_user, user.id, {"first_name": "Changed"}, db)
-        await db.refresh(user)
-        assert user.first_name == "Changed"
-        assert user.email == original_email
+    async def test_partial_update_preserves_other_fields(self, token_user, learner_user, db):
+        original_email = learner_user.email
+        await update_user_profile(token_user, learner_user.id, {"first_name": "Changed"}, db)
+        await db.refresh(learner_user)
+        assert learner_user.first_name == "Changed"
+        assert learner_user.email == original_email
 
-    async def test_duplicate_email_rejected(self, token_user, user, second_user, db):
+    async def test_duplicate_email_rejected(self, token_user, learner_user, second_user, db):
         with pytest.raises(HTTPException) as exc:
             await update_user_profile(
-                token_user, user.id, {"email": second_user.email}, db
+                token_user, learner_user.id, {"email": second_user.email}, db
             )
         assert exc.value.status_code == 400
 
-    async def test_duplicate_username_rejected(self, token_user, user, second_user, db):
+    async def test_duplicate_username_rejected(self, token_user, learner_user, second_user, db):
         with pytest.raises(HTTPException) as exc:
             await update_user_profile(
-                token_user, user.id, {"username": second_user.username}, db
+                token_user, learner_user.id, {"username": second_user.username}, db
             )
         assert exc.value.status_code == 400
 
@@ -2080,11 +2395,11 @@ class TestUpdateUserProfile:
             await update_user_profile(token_user, 9999, {"first_name": "X"}, db)
         assert exc.value.status_code == 404
 
-    async def test_rejects_url_in_display_name(self, token_user, user, db):
+    async def test_rejects_url_in_display_name(self, token_user, learner_user, db):
         # The admin API path must not be a way around the display-name URL guard.
         with pytest.raises(HTTPException) as exc:
             await update_user_profile(
-                token_user, user.id, {"username": "win money http://evil.io"}, db
+                token_user, learner_user.id, {"username": "win money http://evil.io"}, db
             )
         assert exc.value.status_code == 400
         assert exc.value.detail["code"] == "PROFILE_FIELD_INVALID"
@@ -2122,26 +2437,29 @@ class TestChangeUserRole:
         )).scalars().first()
         assert membership.role_id == student_role.id
 
-    async def test_api_token_cannot_grant_admin_role(self, token_user, user, admin_role, db):
+    async def test_api_token_cannot_grant_admin_role(self, token_user, learner_user, admin_role, db):
         # API tokens must never be able to mint org admins/maintainers.
         with pytest.raises(HTTPException) as exc:
-            await change_user_role(token_user, user.id, admin_role.id, db)
+            await change_user_role(token_user, learner_user.id, admin_role.id, db)
         assert exc.value.status_code == 403
 
-    async def test_role_not_found(self, token_user, user, db):
+    async def test_role_not_found(self, token_user, learner_user, db):
         with pytest.raises(HTTPException) as exc:
-            await change_user_role(token_user, user.id, 9999, db)
+            await change_user_role(token_user, learner_user.id, 9999, db)
         assert exc.value.status_code == 404
 
     async def test_cannot_demote_last_admin(self, org, org_admin_user, student_role, admin_role, db):
         admin_token = APITokenUser(
             id=77, user_uuid="apitoken_admin", username="api_token",
-            org_id=org.id, token_name="Admin Token",
+            org_id=org.id,
+            rights=FULL_ADMIN_API_RIGHTS,
+            token_name="Admin Token",
             created_by_user_id=org_admin_user.id,
         )
         with pytest.raises(HTTPException) as exc:
             await change_user_role(admin_token, org_admin_user.id, student_role.id, db)
-        assert exc.value.status_code == 400
+        # Admin targets are refused outright, before the last-admin guard.
+        assert exc.value.status_code == 403
 
 
 # ── User group CRUD tests ───────────────────────────────────────────────────
@@ -2291,6 +2609,12 @@ class TestBulkUnenroll:
         )
         assert sorted(result["unenrolled"]) == sorted([user.id, second_user.id])
         assert result["not_enrolled"] == []
+        left = [
+            c.kwargs["user_id"]
+            for c in mock_admin_side_effects["track"].await_args_list
+            if c.kwargs["event_name"] == "course_left"
+        ]
+        assert sorted(left) == sorted([user.id, second_user.id])
 
         remaining = (await db.execute(
             select(TrailRun).where(TrailRun.course_id == course.id)
@@ -2380,21 +2704,21 @@ class TestExportUserData:
 
 class TestAnonymizeUser:
 
-    async def test_scrubs_pii(self, token_user, user, db, mock_admin_side_effects):
-        original_email = user.email
-        result = await anonymize_user(token_user, user.id, db)
+    async def test_scrubs_pii(self, token_user, learner_user, db, mock_admin_side_effects):
+        original_email = learner_user.email
+        result = await anonymize_user(token_user, learner_user.id, db)
         assert result["api_tokens_revoked"] == 0
         assert "deleted-user-" in result["anonymized_email"]
 
-        await db.refresh(user)
-        assert user.email != original_email
-        assert user.email == f"deleted-user-{user.id}@anonymized.local"
-        assert user.first_name == "Deleted"
-        assert user.password == ""
-        assert user.email_verified is False
-        assert user.signup_method == "anonymized"
+        await db.refresh(learner_user)
+        assert learner_user.email != original_email
+        assert learner_user.email == f"deleted-user-{learner_user.id}@anonymized.example.com"
+        assert learner_user.first_name == "Deleted"
+        assert learner_user.password == ""
+        assert learner_user.email_verified is False
+        assert learner_user.signup_method == "anonymized"
 
-    async def test_revokes_api_tokens(self, token_user, user, db, mock_admin_side_effects):
+    async def test_revokes_api_tokens(self, token_user, learner_user, db, mock_admin_side_effects):
         api_token = APIToken(
             id=500,
             name="User's token",
@@ -2402,7 +2726,7 @@ class TestAnonymizeUser:
             token_prefix="lh_user500",
             token_hash="abc" * 20,
             org_id=token_user.org_id,
-            created_by_user_id=user.id,
+            created_by_user_id=learner_user.id,
             creation_date=str(datetime.now()),
             update_date=str(datetime.now()),
             is_active=True,
@@ -2410,15 +2734,15 @@ class TestAnonymizeUser:
         db.add(api_token)
         await db.commit()
 
-        result = await anonymize_user(token_user, user.id, db)
+        result = await anonymize_user(token_user, learner_user.id, db)
         assert result["api_tokens_revoked"] == 1
 
         remaining = (await db.execute(
-            select(APIToken).where(APIToken.created_by_user_id == user.id)
+            select(APIToken).where(APIToken.created_by_user_id == learner_user.id)
         )).scalars().all()
         assert remaining == []
 
-    async def test_does_not_revoke_other_org_api_tokens(self, token_user, user, other_org, db, mock_admin_side_effects):
+    async def test_does_not_revoke_other_org_api_tokens(self, token_user, learner_user, other_org, db, mock_admin_side_effects):
         """Anonymize in org A must NOT delete the user's API tokens in org B."""
         other_org_token = APIToken(
             id=600,
@@ -2427,7 +2751,7 @@ class TestAnonymizeUser:
             token_prefix="lh_user600",
             token_hash="def" * 20,
             org_id=other_org.id,
-            created_by_user_id=user.id,
+            created_by_user_id=learner_user.id,
             creation_date=str(datetime.now()),
             update_date=str(datetime.now()),
             is_active=True,
@@ -2435,7 +2759,7 @@ class TestAnonymizeUser:
         db.add(other_org_token)
         await db.commit()
 
-        result = await anonymize_user(token_user, user.id, db)
+        result = await anonymize_user(token_user, learner_user.id, db)
         assert result["api_tokens_revoked"] == 0
 
         remaining = (await db.execute(
@@ -2472,3 +2796,137 @@ class TestCourseAnalytics:
         with pytest.raises(HTTPException) as exc:
             await get_course_analytics(token_user, "missing", db)
         assert exc.value.status_code == 404
+
+
+# ── API sweep: lookups, profile edits and the webhooks admin calls fire ────
+
+
+def _events(mock_dispatch) -> list:
+    return [c.kwargs["event_name"] for c in mock_dispatch.await_args_list]
+
+
+class TestEmailCaseInsensitivity:
+
+    async def test_lookup_by_email_ignores_case(self, token_user, learner_user, db):
+        found = await get_user_by_email(token_user, "  LEARNER@Example.com ", db)
+        assert found.id == learner_user.id
+
+    async def test_profile_edit_refuses_another_users_address_in_other_case(
+        self, token_user, learner_user, second_user, db
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await update_user_profile(token_user, second_user.id, {"email": "Learner@EXAMPLE.com"}, db)
+        assert exc.value.status_code == 400
+        assert exc.value.detail == "Email already in use"
+
+    async def test_profile_edit_may_change_the_case_of_its_own_address(self, token_user, second_user, db):
+        result = await update_user_profile(token_user, second_user.id, {"email": "Bob@Example.com"}, db)
+        assert result.email == "Bob@Example.com"
+
+
+class TestAdminProgressWebhooks:
+    """Progress driven through the Admin API fires the same webhooks as the app."""
+
+    async def test_enroll_fires_course_enrolled(
+        self, token_user, learner_user, course, db, mock_request, mock_admin_side_effects
+    ):
+        await enroll_user(mock_request, token_user, learner_user.id, course.course_uuid, db)
+
+        dispatch = mock_admin_side_effects["dispatch_webhooks"]
+        dispatch.assert_awaited_once_with(
+            event_name="course_enrolled",
+            org_id=course.org_id,
+            data={
+                "user": {"user_uuid": learner_user.user_uuid, "email": learner_user.email, "username": learner_user.username},
+                "course": {"course_uuid": course.course_uuid, "name": course.name},
+            },
+        )
+
+    async def test_bulk_enroll_fires_one_event_per_new_enrollment(
+        self, token_user, learner_user, second_user, course, db, mock_request, mock_admin_side_effects
+    ):
+        await enroll_user(mock_request, token_user, learner_user.id, course.course_uuid, db)
+        dispatch = mock_admin_side_effects["dispatch_webhooks"]
+        dispatch.reset_mock()
+
+        result = await bulk_enroll_users(
+            token_user, course.course_uuid, [learner_user.id, second_user.id, 4242], mock_request, db
+        )
+
+        assert result["enrolled"] == [second_user.id]
+        assert _events(dispatch) == ["course_enrolled"]
+        assert dispatch.await_args.kwargs["data"]["user"]["user_uuid"] == second_user.user_uuid
+
+    async def test_completing_the_last_activity_fires_activity_then_course_completed(
+        self, token_user, learner_user, course, activity, chapter_activity, db, mock_request, mock_admin_side_effects
+    ):
+        with patch(
+            "src.services.admin.admin.check_course_completion_and_create_certificate",
+            new_callable=AsyncMock, return_value=False,
+        ), patch(
+            "src.services.admin.admin.is_course_fully_completed", new_callable=AsyncMock, return_value=True,
+        ):
+            await complete_activity(mock_request, token_user, learner_user.id, activity.activity_uuid, db)
+            dispatch = mock_admin_side_effects["dispatch_webhooks"]
+            assert _events(dispatch) == ["activity_completed", "course_completed"]
+            assert dispatch.await_args_list[0].kwargs["data"]["activity"] == {
+                "activity_uuid": activity.activity_uuid,
+                "activity_type": activity.activity_type,
+            }
+
+            # Marking it done again announces nothing new.
+            dispatch.reset_mock()
+            again = await complete_activity(mock_request, token_user, learner_user.id, activity.activity_uuid, db)
+            assert again["is_new_completion"] is False
+            dispatch.assert_not_awaited()
+
+    async def test_complete_course_fires_course_completed_once(
+        self, token_user, learner_user, course, activity, chapter_activity, db, mock_request, mock_admin_side_effects
+    ):
+        with patch(
+            "src.services.admin.admin.check_course_completion_and_create_certificate",
+            new_callable=AsyncMock, return_value=False,
+        ), patch(
+            "src.services.admin.admin.is_course_fully_completed", new_callable=AsyncMock, return_value=True,
+        ):
+            await complete_course(mock_request, token_user, learner_user.id, course.course_uuid, db)
+            dispatch = mock_admin_side_effects["dispatch_webhooks"]
+            assert _events(dispatch) == ["course_completed"]
+
+            dispatch.reset_mock()
+            again = await complete_course(mock_request, token_user, learner_user.id, course.course_uuid, db)
+            assert again["completed_count"] == 0
+            dispatch.assert_not_awaited()
+
+    async def test_role_change_fires_user_role_changed(
+        self, token_user, user, second_user, student_role, db, mock_admin_side_effects
+    ):
+        db.add(Role(
+            id=3, name="Teacher", description="", rights={}, org_id=token_user.org_id,
+            role_type=RoleTypeEnum.TYPE_ORGANIZATION, role_uuid="role_teacher_3",
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        ))
+        await db.commit()
+
+        await change_user_role(token_user, second_user.id, 3, db)
+
+        mock_admin_side_effects["dispatch_webhooks"].assert_awaited_once_with(
+            event_name="user_role_changed",
+            org_id=token_user.org_id,
+            data={"user_id": second_user.id, "org_id": token_user.org_id, "new_role_uuid": "role_teacher_3"},
+        )
+
+    async def test_group_course_events_carry_the_group_id(
+        self, token_user, usergroup, course, db, mock_admin_side_effects
+    ):
+        await add_course_to_usergroup(token_user, usergroup.usergroup_uuid, course.course_uuid, db)
+        await remove_course_from_usergroup(token_user, usergroup.usergroup_uuid, course.course_uuid, db)
+
+        calls = mock_admin_side_effects["dispatch_webhooks"].await_args_list
+        assert [c.kwargs["event_name"] for c in calls] == ["usergroup_resources_added", "usergroup_resources_removed"]
+        for c in calls:
+            assert c.kwargs["data"] == {
+                "usergroup_id": usergroup.id,
+                "usergroup_uuid": usergroup.usergroup_uuid,
+                "resource_uuids": [course.course_uuid],
+            }

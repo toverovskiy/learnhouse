@@ -1,5 +1,5 @@
 import { mergeAttributes, Node } from '@tiptap/core'
-import { ReactNodeViewRenderer } from '@tiptap/react'
+import { lhNodeView } from '@components/Objects/Editor/core/nodeView'
 import dynamic from 'next/dynamic'
 
 const ExternalVideoComponent = dynamic(
@@ -33,7 +33,7 @@ const ExternalVideo = Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(ExternalVideoComponent as any)
+    return lhNodeView(ExternalVideoComponent as any)
   },
 })
 

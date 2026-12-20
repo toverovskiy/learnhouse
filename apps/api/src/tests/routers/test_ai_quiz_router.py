@@ -41,7 +41,8 @@ def _http_req():
 
 @pytest.fixture(autouse=True)
 def _allow_rbac():
-    with patch.object(qz, "check_resource_access", new=AsyncMock()):
+    with patch.object(qz, "check_resource_access", new=AsyncMock()), \
+         patch.object(qz, "require_org_create_permission", new=AsyncMock()):
         yield
 
 
@@ -72,7 +73,7 @@ async def test_happy_path_no_activity():
     record = SimpleNamespace(ai_generation_uuid="aigen_1")
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
          patch.object(qz, "enforce_ai_rate_limit"), \
-         patch.object(qz, "reserve_ai_credit", new=AsyncMock()), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()), \
          patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
          patch.object(qz, "generate_quiz", new=AsyncMock(return_value=(_QUIZ, "s1"))), \
          patch.object(qz, "record_generation", new=AsyncMock(return_value=record)):
@@ -90,7 +91,7 @@ async def test_happy_path_with_activity_grounding():
     rec = AsyncMock(return_value=record)
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
          patch.object(qz, "enforce_ai_rate_limit"), \
-         patch.object(qz, "reserve_ai_credit", new=AsyncMock()), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()), \
          patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
          patch.object(qz, "generate_quiz", new=AsyncMock(return_value=(_QUIZ, "s1"))), \
          patch.object(qz, "record_generation", new=rec):
@@ -108,35 +109,32 @@ async def test_activity_grounding_denied_by_rbac():
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
          patch.object(qz, "check_resource_access",
                       new=AsyncMock(side_effect=HTTPException(status_code=403, detail="denied"))), \
-         patch.object(qz, "reserve_ai_credit", new=reserve):
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=reserve):
         with pytest.raises(HTTPException) as exc:
             await qz.api_generate_quiz(body, _http_req(), _user(), _db_returning(_org(), activity, course))
     assert exc.value.status_code == 403
     reserve.assert_not_called()
 
 
-async def test_activity_missing_grounding_skipped():
-    body = GenerateQuizRequest(org_id=5, prompt="p", activity_uuid="act_missing")
-    record = SimpleNamespace(ai_generation_uuid="aigen_3")
+async def test_activity_missing_is_404_not_ungated():
+    """An activity uuid that doesn't resolve must not skip both gates."""
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
-         patch.object(qz, "enforce_ai_rate_limit"), \
-         patch.object(qz, "reserve_ai_credit", new=AsyncMock()), \
-         patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
-         patch.object(qz, "generate_quiz", new=AsyncMock(return_value=(_QUIZ, "s1"))), \
-         patch.object(qz, "record_generation", new=AsyncMock(return_value=record)):
-        # org, then activity None
-        resp = await qz.api_generate_quiz(body, _http_req(), _user(), _db_returning(_org(), None))
-    assert resp.quiz["quizId"] == "quiz_1"
+         patch.object(qz, "_load_activity_content", new=AsyncMock(return_value=(None, None, None))), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()) as reserve:
+        with pytest.raises(HTTPException) as exc:
+            await qz.api_generate_quiz(GenerateQuizRequest(org_id=5, prompt="p", activity_uuid="act_missing"), MagicMock(), _user(), _db_returning(_org()))
+    assert exc.value.status_code == 404
+    reserve.assert_not_awaited()
 
 
 async def test_empty_quiz_refunds_and_502():
     body = GenerateQuizRequest(org_id=5, prompt="p")
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
          patch.object(qz, "enforce_ai_rate_limit"), \
-         patch.object(qz, "reserve_ai_credit", new=AsyncMock()), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()), \
          patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
          patch.object(qz, "generate_quiz", new=AsyncMock(return_value=({"quizId": "q", "questions": []}, "s1"))), \
-         patch.object(qz, "refund_ai_credit") as refund:
+         patch("src.security.features_utils.usage.refund_ai_credit") as refund:
         with pytest.raises(HTTPException) as exc:
             await qz.api_generate_quiz(body, _http_req(), _user(), _db_returning(_org()))
     assert exc.value.status_code == 502
@@ -147,10 +145,10 @@ async def test_not_configured_refunds_and_403():
     body = GenerateQuizRequest(org_id=5, prompt="p")
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
          patch.object(qz, "enforce_ai_rate_limit"), \
-         patch.object(qz, "reserve_ai_credit", new=AsyncMock()), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()), \
          patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
          patch.object(qz, "generate_quiz", new=AsyncMock(side_effect=AINotConfiguredError("no key"))), \
-         patch.object(qz, "refund_ai_credit") as refund:
+         patch("src.security.features_utils.usage.refund_ai_credit") as refund:
         with pytest.raises(HTTPException) as exc:
             await qz.api_generate_quiz(body, _http_req(), _user(), _db_returning(_org()))
     assert exc.value.status_code == 403
@@ -161,10 +159,10 @@ async def test_generation_error_refunds_and_502():
     body = GenerateQuizRequest(org_id=5, prompt="p")
     with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
          patch.object(qz, "enforce_ai_rate_limit"), \
-         patch.object(qz, "reserve_ai_credit", new=AsyncMock()), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()), \
          patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
          patch.object(qz, "generate_quiz", new=AsyncMock(side_effect=RuntimeError("boom"))), \
-         patch.object(qz, "refund_ai_credit") as refund:
+         patch("src.security.features_utils.usage.refund_ai_credit") as refund:
         with pytest.raises(HTTPException) as exc:
             await qz.api_generate_quiz(body, _http_req(), _user(), _db_returning(_org()))
     assert exc.value.status_code == 502
@@ -184,3 +182,43 @@ async def test_history_and_delete():
         with pytest.raises(HTTPException) as exc:
             await qz.api_delete_quiz_history("x", _user(), AsyncMock())
     assert exc.value.status_code == 404
+
+
+@pytest.fixture(autouse=True)
+def _skip_org_mfa_policy():
+    """No-op the org two-factor policy for this module.
+
+    These tests drive the router with a hand-rolled session whose `execute`
+    returns a fixed, ordered list of results. The policy check issues its own
+    queries, which would consume entries from that list and desynchronise every
+    subsequent lookup. The policy itself is covered directly in
+    src/tests/security/test_mfa_org_policy.py.
+    """
+    with patch.object(qz, "enforce_org_mfa", new=AsyncMock(return_value=None)):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _ai_credit_store(ai_credit_spy):
+    """Fake credit store + usage ledger for metered AI charges (conftest)."""
+    yield ai_credit_spy
+
+
+async def test_db_connection_is_released_before_the_model_call():
+    """The generation can take tens of seconds: the session commits (handing
+    its pooled connection back) before it starts, not after."""
+    db = _db_returning(_org())
+    seen = {}
+
+    async def fake_generate(**kwargs):
+        seen["commits"] = db.commit.await_count
+        return _QUIZ, "s1"
+
+    with patch.object(qz, "is_org_member", new=AsyncMock(return_value=True)), \
+         patch.object(qz, "enforce_ai_rate_limit"), \
+         patch("src.security.features_utils.usage.reserve_ai_credit", new=AsyncMock()), \
+         patch.object(qz, "resolve_model_for_org", new=AsyncMock(return_value="m")), \
+         patch.object(qz, "generate_quiz", new=fake_generate), \
+         patch.object(qz, "record_generation", new=AsyncMock(return_value=SimpleNamespace(ai_generation_uuid="g"))):
+        await qz.api_generate_quiz(GenerateQuizRequest(org_id=5, prompt="p"), _http_req(), _user(), db)
+    assert seen["commits"] >= 1

@@ -1,15 +1,16 @@
 'use client'
 import React, { useState, useEffect, useCallback } from 'react'
 import {
-  CheckCircle2,
+  CheckCircle,
   XCircle,
-  ChevronDown,
-  ChevronRight,
+  CaretDown,
+  CaretRight,
   Clock,
-  RotateCcw,
-  Loader2,
-  ChevronLeft,
-} from 'lucide-react'
+  ArrowCounterClockwise,
+  CircleNotch,
+  CaretLeft,
+} from '@phosphor-icons/react'
+import { useTranslation } from 'react-i18next'
 import { getAPIUrl } from '@services/config/config'
 
 interface Submission {
@@ -43,6 +44,7 @@ export default function SubmissionHistory({
   accessToken,
   onRestoreCode,
 }: Props) {
+  const { t } = useTranslation()
   const [data, setData] = useState<HistoryResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -63,11 +65,11 @@ export default function SubmissionHistory({
       const json = await resp.json()
       setData(json)
     } catch (err: any) {
-      setError(err.message || 'Failed to load history')
+      setError(err.message || t('editor.blocks.code_playground.history_load_failed'))
     } finally {
       setLoading(false)
     }
-  }, [activityUuid, blockId, accessToken, page])
+  }, [activityUuid, blockId, accessToken, page, t])
 
   useEffect(() => {
     fetchHistory()
@@ -76,7 +78,7 @@ export default function SubmissionHistory({
   if (!activityUuid) {
     return (
       <div className="text-sm text-neutral-400 text-center py-8">
-        Submission history is not available in this context.
+        {t('editor.blocks.code_playground.history_unavailable')}
       </div>
     )
   }
@@ -84,7 +86,7 @@ export default function SubmissionHistory({
   if (loading) {
     return (
       <div className="flex items-center justify-center py-12">
-        <Loader2 className="animate-spin text-neutral-400" size={20} />
+        <CircleNotch weight="duotone" className="animate-spin text-neutral-400" size={20} />
       </div>
     )
   }
@@ -97,7 +99,7 @@ export default function SubmissionHistory({
           onClick={fetchHistory}
           className="ml-2 underline text-neutral-500 hover:text-neutral-700"
         >
-          Retry
+          {t('common.retry')}
         </button>
       </div>
     )
@@ -106,7 +108,7 @@ export default function SubmissionHistory({
   if (!data || data.submissions.length === 0) {
     return (
       <div className="text-sm text-neutral-400 text-center py-8">
-        No submissions yet. Run your code to create a submission.
+        {t('editor.blocks.code_playground.history_empty')}
       </div>
     )
   }
@@ -137,24 +139,24 @@ export default function SubmissionHistory({
               className="w-full flex items-center gap-2 px-3 py-2.5 text-left hover:bg-neutral-100/60 transition-colors"
             >
               {isExpanded ? (
-                <ChevronDown size={14} className="text-neutral-400 shrink-0" />
+                <CaretDown weight="duotone" size={14} className="text-neutral-400 shrink-0" />
               ) : (
-                <ChevronRight size={14} className="text-neutral-400 shrink-0" />
+                <CaretRight weight="duotone" size={14} className="text-neutral-400 shrink-0" data-dir-flip />
               )}
 
               {sub.passed ? (
-                <CheckCircle2 size={15} className="text-emerald-500 shrink-0" />
+                <CheckCircle weight="duotone" size={15} className="text-emerald-500 shrink-0" />
               ) : (
-                <XCircle size={15} className="text-red-400 shrink-0" />
+                <XCircle weight="duotone" size={15} className="text-red-400 shrink-0" />
               )}
 
               <span className="text-xs font-semibold text-neutral-700">
-                {sub.passed_tests}/{sub.total_tests} passed
+                {t('editor.blocks.code_playground.history_passed', { passed: sub.passed_tests, total: sub.total_tests })}
               </span>
 
               {sub.execution_time_ms !== null && (
                 <span className="flex items-center gap-0.5 text-[10px] text-neutral-400 ml-auto">
-                  <Clock size={10} />
+                  <Clock weight="duotone" size={10} />
                   {sub.execution_time_ms}ms
                 </span>
               )}
@@ -175,8 +177,8 @@ export default function SubmissionHistory({
                     onClick={() => onRestoreCode(sub.source_code)}
                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-600 hover:text-neutral-800 bg-neutral-100 hover:bg-neutral-200 rounded-md transition-colors"
                   >
-                    <RotateCcw size={12} />
-                    Restore this code
+                    <ArrowCounterClockwise weight="duotone" size={12} />
+                    {t('editor.blocks.code_playground.restore_code')}
                   </button>
                 </div>
               </div>
@@ -195,19 +197,19 @@ export default function SubmissionHistory({
               onClick={() => setPage((p) => p - 1)}
               className="flex items-center gap-1 text-xs text-neutral-500 hover:text-neutral-700 disabled:opacity-30 disabled:cursor-not-allowed"
             >
-              <ChevronLeft size={14} />
-              Previous
+              <CaretLeft weight="duotone" size={14} data-dir-flip />
+              {t('common.previous')}
             </button>
             <span className="text-[11px] text-neutral-400">
-              Page {page} of {totalPages}
+              {t('boards.pagination.page_of', { current: page, total: totalPages })}
             </span>
             <button
               disabled={page >= totalPages}
               onClick={() => setPage((p) => p + 1)}
               className="flex items-center gap-1 text-xs text-neutral-500 hover:text-neutral-700 disabled:opacity-30 disabled:cursor-not-allowed"
             >
-              Next
-              <ChevronRight size={14} />
+              {t('common.next')}
+              <CaretRight weight="duotone" size={14} data-dir-flip />
             </button>
           </div>
         )

@@ -4,7 +4,7 @@ Generates a full assignment + graded tasks grounded on a course's content.
 Structured output (``AIAssignmentPlan``) keeps the model on-rails; the service
 then converts each task into the exact ``contents`` shape the server graders in
 ``src/services/courses/activities/assignments.py`` expect, stamping the ids
-(questionUUID / optionUUID / blankUUID). Nothing is persisted here — the plan is
+(questionUUID / optionUUID / blankUUID). Nothing is persisted here; the plan is
 returned for the teacher to preview, edit, and save via the existing endpoints.
 """
 
@@ -18,23 +18,37 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.ai.base import get_chat_session_history, save_message_to_history
 from src.services.ai.llm import generate, model_for_tier
-from src.services.ai.rag.content_extraction import extract_all_course_content
+from src.services.ai.rag.content_extraction import iter_course_content
 from src.services.ai.schemas.assignment import (
     AIAssignmentPlan,
     AITask,
     GeneratedAssignmentPlan,
     GeneratedTask,
 )
+from src.services.courses.activities.quiz_modes import (
+    GRADING_MODE_ALL_OR_NOTHING,
+    RESPONSE_TYPE_MULTIPLE,
+    count_correct_options,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_TASKS = 10
 MAX_CONTEXT_CHARS = 8000
+# One lesson can fill at most this much of the context, so a long first
+# lesson doesn't crowd out the rest of the course.
+MAX_ACTIVITY_CONTEXT_CHARS = 2000
 
 _SYSTEM_PROMPT = """You are an expert instructional designer generating a graded assignment for a course.
 
 You know these task types and MUST use their exact structure:
-- QUIZ: multiple-choice; each question has options, each option marked correct or not. At least one correct option per question.
+- QUIZ: each question has options, each option marked correct or not, and a response_type:
+    * response_type "single": exactly ONE option is correct; the learner picks one.
+    * response_type "multiple": a select-all-that-apply question; mark EVERY correct
+      option correct (two or more), and the learner must find all of them.
+  At least one correct option per question, and response_type must match the number of
+  correct options you mark. Use "multiple" when the material genuinely has several right
+  answers; do not force it.
 - FORM: fill-in-the-blank; each question has one or more blanks, each with the correct answer (and optional hint).
 - SHORT_ANSWER: an open text prompt with a list of accepted answers and a match_mode (default case_insensitive).
 - NUMBER_ANSWER: a prompt expecting a numeric answer, with correct_value and a tolerance (use 0 for exact).
@@ -50,23 +64,30 @@ Rules:
 
 
 async def _course_context(course_id: int, org_id: int, db_session: AsyncSession) -> str:
-    try:
-        chunks = await extract_all_course_content(course_id, org_id, db_session)
-    except Exception:
-        logger.warning("Failed to extract course content for assignment grounding", exc_info=True)
-        return ""
+    """The course's text in reading order, up to ``MAX_CONTEXT_CHARS``.
+
+    Lessons are extracted one at a time and extraction stops once the budget
+    is full (it used to extract every lesson of the course, then keep the
+    first 8000 characters, in id order). Translated copies of pages are left
+    out: they repeat the same lesson in other languages.
+    """
     parts: list[str] = []
     total = 0
-    for c in chunks:
-        text = (c.get("text") or "").strip()
-        if not text:
-            continue
-        header = f"# {c.get('chapter_name', '')} / {c.get('activity_name', '')}".strip()
-        piece = f"{header}\n{text}"
-        parts.append(piece)
-        total += len(piece)
-        if total >= MAX_CONTEXT_CHARS:
-            break
+    try:
+        async for c in iter_course_content(course_id, org_id, db_session, translations=False):
+            text = (c.get("text") or "").strip()
+            if not text:
+                continue
+            header = f"# {c.get('chapter_name', '')} / {c.get('activity_name', '')}".strip()
+            piece = f"{header}\n{text[:MAX_ACTIVITY_CONTEXT_CHARS]}"
+            parts.append(piece)
+            total += len(piece) + 2
+            if total >= MAX_CONTEXT_CHARS:
+                break
+    except Exception:
+        logger.warning("Failed to extract course content for assignment grounding", exc_info=True)
+        if not parts:
+            return ""
     return "\n\n".join(parts)[:MAX_CONTEXT_CHARS]
 
 
@@ -83,14 +104,23 @@ def _quiz_contents(task: AITask) -> dict:
             }
             for opt in q.options
         ]
+        # The answer key wins over the declared mode. A model that marks two
+        # options correct while labelling the question "single" would otherwise
+        # produce a pick-one question the learner can never get right.
+        response_type = q.response_type
+        if count_correct_options(options) >= 2:
+            response_type = RESPONSE_TYPE_MULTIPLE
         questions.append(
             {
                 "questionUUID": f"question_{uuid4()}",
                 "questionText": q.question_text,
+                "response_type": response_type,
                 "options": options,
             }
         )
-    return {"questions": questions}
+    # Generated quizzes grade all-or-nothing, same as every hand-authored one;
+    # the teacher can switch the task to partial credit in the task editor.
+    return {"questions": questions, "grading_mode": GRADING_MODE_ALL_OR_NOTHING}
 
 
 def _form_contents(task: AITask) -> dict:
@@ -211,12 +241,16 @@ async def generate_assignment_plan(
     num_tasks: int = 3,
     allowed_task_types: list[str] | None = None,
     session_uuid: str | None = None,
+    user_id: int | None = None,
 ) -> tuple[GeneratedAssignmentPlan, str]:
     """Generate an assignment plan grounded on course content. Does not persist."""
     num_tasks = max(1, min(num_tasks, MAX_TASKS))
     allowed = allowed_task_types or ["QUIZ", "FORM", "SHORT_ANSWER", "NUMBER_ANSWER", "FILE_SUBMISSION"]
 
     context = await _course_context(course_id, org_id, db_session)
+    # Hand the pooled connection back for the model call (nothing is pending;
+    # the caller's session checks one out again to record the generation).
+    await db_session.commit()
 
     session = get_chat_session_history(session_uuid)
     resolved_session_uuid = session["aichat_uuid"]
@@ -254,6 +288,11 @@ async def generate_assignment_plan(
             continue
         generated_tasks.append(gen_task)
 
+    # The prompt asks for exactly num_tasks, but a model can over-produce; cap
+    # the persisted plan so a chatty response can't create more tasks than the
+    # (already clamped) request allowed.
+    generated_tasks = generated_tasks[:num_tasks]
+
     generated = GeneratedAssignmentPlan(
         title=plan.title,
         description=plan.description,
@@ -265,7 +304,10 @@ async def generate_assignment_plan(
     # amend it instead of regenerating from scratch.
     assistant_turn = json.dumps(generated.model_dump())
     try:
-        save_message_to_history(resolved_session_uuid, prompt.strip(), assistant_turn, org_id=org_id)
+        save_message_to_history(
+            resolved_session_uuid, prompt.strip(), assistant_turn,
+            user_id=user_id, org_id=org_id, listed=False,
+        )
     except Exception:
         logger.debug("Failed to persist assignment refine history", exc_info=True)
 

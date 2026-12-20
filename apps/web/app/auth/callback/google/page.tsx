@@ -1,93 +1,149 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useSearchParams, useRouter } from 'next/navigation'
-import { Loader2, AlertTriangle, ShieldAlert } from 'lucide-react'
-import Link from 'next/link'
-import { useAuth, validateOAuthState } from '@components/Contexts/AuthContext'
-import { getLEARNHOUSE_DOMAIN_VAL, getLEARNHOUSE_TOP_DOMAIN_VAL, getAPIUrl } from '@services/config/config'
+import { ShieldWarning, WarningCircle } from '@phosphor-icons/react'
+import { AuthStatus, AuthStatusScreen, authButtonClass } from '@components/Auth/AuthUI'
+import { useTranslation } from 'react-i18next'
+import { decodeOAuthStatePayload, useAuth, validateOAuthState } from '@components/Contexts/AuthContext'
+import { getLEARNHOUSE_DOMAIN_VAL, getAPIUrl } from '@services/config/config'
 import { getErrorMessage } from '@services/utils/ts/errorMessage'
+import { oauthBounceCheckUrl } from '@/lib/auth/oauthBounce'
+import { readOAuthContextCookies } from '@/lib/auth/oauthCookies'
+import { isMemberLimitError } from '@/lib/auth/signup'
+import { clearOAuthContextCookies } from '@/lib/auth/oauthCookiesClient'
+import {
+  callbackHomeHref,
+  callbackRetryHref,
+  callbackTargets,
+  callbackUrlToOrgRoot,
+  isInviteEmailMismatch,
+  mfaLoginHref,
+} from '@/lib/auth/oauthCallback'
 
 export default function GoogleCallbackPage() {
+  const { t } = useTranslation()
   const searchParams = useSearchParams()
   const router = useRouter()
   const { signIn } = useAuth()
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<'loading' | 'success' | 'error' | 'csrf_error'>('loading')
+  // Where the error buttons lead: the sign-in's own site (and invitation page),
+  // not this page's host, which is often the platform domain.
+  const [linkContext, setLinkContext] = useState<{ callbackUrl: string | null; trustedOrigin: string | null }>({
+    callbackUrl: null,
+    trustedOrigin: null,
+  })
+  // Signed in with a Google account other than the invited one.
+  const [inviteMismatch, setInviteMismatch] = useState(false)
+  // The authorization code is single-use: a second run of the effect (React
+  // StrictMode, or signIn changing identity) would redeem it again and fail.
+  const handledRef = useRef<string | null>(null)
 
   useEffect(() => {
+    const callbackKey = searchParams.toString()
+    if (handledRef.current === callbackKey) return
+    handledRef.current = callbackKey
+
+    // Every way out of this page drops the org context cookies, so a stale org
+    // or invitation can't ride along with a later sign-in.
+    const fail = (message: string, kind: 'error' | 'csrf_error' = 'error') => {
+      clearOAuthContextCookies()
+      setError(message)
+      setStatus(kind)
+    }
+
+    // Server check of the state's signature; null when it isn't ours.
+    const verifyState = async (state: string): Promise<{ returnOrigin: string | null } | null> => {
+      try {
+        const verifyRes = await fetch('/api/auth/google/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state }),
+        })
+        const verified = verifyRes.ok ? await verifyRes.json() : null
+        if (!verified?.valid) return null
+        const returnOrigin = typeof verified.returnOrigin === 'string' ? verified.returnOrigin : null
+        if (returnOrigin) setLinkContext((prev) => ({ ...prev, trustedOrigin: returnOrigin }))
+        return { returnOrigin }
+      } catch {
+        return null
+      }
+    }
+
     const handleCallback = async () => {
       const code = searchParams.get('code')
       const state = searchParams.get('state')
       const errorParam = searchParams.get('error')
 
-      // Handle OAuth errors from Google
+      // The buttons on an error screen point at the site the sign-in started
+      // from. The state's callbackUrl is only used for an origin that checks
+      // out (see callbackTargets).
+      const statePayload = state ? decodeOAuthStatePayload(state) : null
+      if (typeof statePayload?.callbackUrl === 'string') {
+        setLinkContext((prev) => ({ ...prev, callbackUrl: statePayload.callbackUrl }))
+      }
+
+      // Handle OAuth errors from Google (cancelled, refused). A signed state
+      // still says which custom domain the buttons should lead back to.
       if (errorParam) {
-        setError(`Google authentication failed: ${errorParam}`)
-        setStatus('error')
+        if (state) await verifyState(state)
+        fail(t('auth.google_callback.google_failed', { error: errorParam }))
         return
       }
 
       if (!code) {
-        setError('No authorization code received from Google')
-        setStatus('error')
+        fail(t('auth.google_callback.no_code'))
         return
       }
 
       if (!state) {
-        setError('Missing state parameter - potential security issue')
-        setStatus('csrf_error')
+        fail(t('auth.google_callback.missing_state'), 'csrf_error')
         return
       }
 
-      // Check if we need to bounce to a custom domain origin.
-      // When OAuth was initiated from a custom domain (e.g., learn.mozilla.org),
-      // Google redirects to the main domain (dev.learnhouse.io). We detect this
-      // via returnOrigin in the state and bounce the code+state to the custom domain
-      // so CSRF validation and cookie-setting happen on the correct origin.
-      try {
-        const stateData = JSON.parse(atob(state))
-        // Validate returnOrigin strictly before bouncing the OAuth code there.
-        // Parse it as a URL and use ONLY its origin (drops any path/query
-        // injection); require an http(s) scheme — rejects `javascript:`/`data:`,
-        // protocol-relative `//evil`, and malformed values that would otherwise
-        // be an open redirect / OAuth-code leak. (Full forgery protection needs
-        // HMAC-signed state — tracked as a follow-up.)
-        // Only bounce the OAuth code to a TRUSTED host: the platform apex / a
-        // platform subdomain (sync), or a REGISTERED custom domain (verified
-        // against the backend). A scheme check alone still allows any https host
-        // (e.g. attacker.com) → open redirect / OAuth-code leak. Anything not
-        // proven trusted is ignored; we fall through to CSRF validation on the
-        // current origin. (HMAC-signed state is the fuller fix — follow-up.)
+      // Verify the state's signature server-side BEFORE trusting anything in
+      // it. Only a state we issued may name a returnOrigin to bounce the code to.
+      const verified = await verifyState(state)
+      if (!verified) {
+        fail(t('auth.google_callback.invalid_request'), 'csrf_error')
+        return
+      }
+      const returnOrigin = verified.returnOrigin
+
+      // When OAuth was initiated from a custom domain, Google redirects to the
+      // main domain; bounce code+state back so CSRF validation and cookies
+      // happen on the right origin. Any other origin must be a configured org
+      // host: an existing org's platform subdomain, or a verified custom domain
+      // whose live DNS still points at us (for_auth), so neither an unrelated
+      // platform subdomain nor a repointed domain can harvest codes.
+      if (returnOrigin) {
         let bounceOrigin: string | null = null
-        if (typeof stateData.returnOrigin === 'string') {
-          try {
-            const u = new URL(stateData.returnOrigin)
-            if (u.protocol === 'http:' || u.protocol === 'https:') {
-              const host = u.hostname
-              const topDomain = getLEARNHOUSE_TOP_DOMAIN_VAL()
-              const isPlatformHost = !!topDomain && (host === topDomain || host.endsWith(`.${topDomain}`))
-              if (isPlatformHost) {
-                bounceOrigin = u.origin
-              } else {
-                // Non-platform host: bounce ONLY if the backend confirms it is a
-                // registered custom domain (200 = resolved to an org).
-                try {
-                  const r = await fetch(
-                    `${getAPIUrl()}orgs/resolve/domain/${encodeURIComponent(host)}`,
-                    { signal: AbortSignal.timeout(5000) },
-                  )
-                  if (r.ok) bounceOrigin = u.origin
-                } catch {
-                  /* verification failed — do not bounce */
-                }
+        try {
+          const u = new URL(returnOrigin)
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            if (u.origin === window.location.origin) {
+              bounceOrigin = u.origin
+            } else {
+              try {
+                const r = await fetch(
+                  oauthBounceCheckUrl(u, getLEARNHOUSE_DOMAIN_VAL(), getAPIUrl()),
+                  { signal: AbortSignal.timeout(8000) },
+                )
+                if (r.ok) bounceOrigin = u.origin
+              } catch {
+                /* verification failed, do not bounce */
               }
             }
-          } catch {
-            /* malformed returnOrigin — ignore, fall through to CSRF validation */
           }
+        } catch {
+          /* malformed returnOrigin: no bounce */
         }
-        if (bounceOrigin && bounceOrigin !== window.location.origin) {
+        if (!bounceOrigin) {
+          fail(t('auth.google_callback.domain_failed'))
+          return
+        }
+        if (bounceOrigin !== window.location.origin) {
           const bounceUrl = new URL('/auth/callback/google', bounceOrigin)
           // Forward all search params (code, state, scope, etc.)
           searchParams.forEach((value, key) => {
@@ -96,49 +152,34 @@ export default function GoogleCallbackPage() {
           window.location.href = bounceUrl.toString()
           return
         }
-      } catch {
-        // State parsing failed, continue to CSRF validation which will handle the error
       }
 
       const stateValidation = validateOAuthState(state)
       if (!stateValidation.valid) {
-        setError('Invalid or expired authentication request. Please try again.')
-        setStatus('csrf_error')
+        fail(t('auth.google_callback.invalid_request'), 'csrf_error')
         return
       }
 
       const callbackUrl = stateValidation.callbackUrl
+      setLinkContext((prev) => ({ ...prev, callbackUrl }))
 
-      // Get org_id from cookie if set
+      // Org context (and, for invitations, the invite code or personal link
+      // token) from the cookies the sign-in page set.
       let orgId: number | undefined
+      let inviteCode: string | undefined
+      let inviteToken: string | undefined
       try {
-        const cookies = document.cookie.split(';')
-        for (const cookie of cookies) {
-          const [name, value] = cookie.trim().split('=')
-          if (name === 'LH_oauth_org_id' && value) {
-            orgId = parseInt(value, 10)
-            if (isNaN(orgId)) {
-              orgId = undefined
-            }
-            break
-          }
-        }
+        const ctx = readOAuthContextCookies(document.cookie)
+        orgId = ctx.orgId
+        inviteCode = ctx.inviteCode
+        inviteToken = ctx.inviteToken
       } catch {
         // Ignore cookie parsing errors
       }
 
       // Consume the OAuth org-context cookies once read, so a stale org id can't
       // bleed into a later OAuth attempt (both domain-scoped and host-only).
-      try {
-        const topDomain = getLEARNHOUSE_TOP_DOMAIN_VAL()
-        const domainAttr = topDomain && topDomain !== 'localhost' ? `; domain=.${topDomain}` : ''
-        for (const n of ['LH_oauth_org_id', 'LH_oauth_orgslug']) {
-          document.cookie = `${n}=; path=/; max-age=0`
-          if (domainAttr) document.cookie = `${n}=; path=/; max-age=0${domainAttr}`
-        }
-      } catch {
-        // best-effort cleanup
-      }
+      clearOAuthContextCookies()
 
       try {
         // redirect_uri must always match what was sent during authorization (main domain)
@@ -155,22 +196,23 @@ export default function GoogleCallbackPage() {
           body: JSON.stringify({
             code,
             redirect_uri: oauthRedirectUri,
+            state,
           }),
         })
 
         if (!tokenResponse.ok) {
           // Surface the real token-exchange error. (There is no
-          // /api/auth/oauth/google/callback route — the old fallback here just
+          // /api/auth/oauth/google/callback route; the old fallback here just
           // 404'd and masked the actual error with a misleading one.)
           const err = await tokenResponse.json().catch(() => ({}))
-          throw new Error(typeof err.error === 'string' && err.error ? err.error : getErrorMessage(err.detail, 'Failed to exchange the Google authorization code.'))
+          throw new Error(typeof err.error === 'string' && err.error ? err.error : getErrorMessage(err.detail, t('auth.google_callback.exchange_failed')))
         }
 
         const tokenData = await tokenResponse.json()
 
         // Validate token response
         if (!tokenData.access_token) {
-          throw new Error('Invalid token response from Google')
+          throw new Error(t('auth.google_callback.invalid_token_response'))
         }
 
         // Get user info from Google
@@ -184,19 +226,25 @@ export default function GoogleCallbackPage() {
         )
 
         if (!userInfoResponse.ok) {
-          throw new Error('Failed to get user info from Google')
+          throw new Error(t('auth.google_callback.userinfo_failed'))
         }
 
         const userInfo = await userInfoResponse.json()
 
         // Validate user info
         if (!userInfo.email) {
-          throw new Error('Could not retrieve email from Google')
+          throw new Error(t('auth.google_callback.no_email'))
         }
 
         // Call Next.js API route to ensure cookies are set properly
-        const oauthUrl = orgId
-          ? `/api/auth/oauth?org_id=${orgId}`
+        const oauthParams = new URLSearchParams()
+        if (orgId) oauthParams.set('org_id', String(orgId))
+        if (orgId && inviteCode) oauthParams.set('invite_code', inviteCode)
+        // A personal invitation link: the sign-in joins the org and accepts it
+        // when the Google address is the invited one.
+        if (inviteToken) oauthParams.set('invite_token', inviteToken)
+        const oauthUrl = oauthParams.toString()
+          ? `/api/auth/oauth?${oauthParams.toString()}`
           : '/api/auth/oauth'
 
         const oauthResponse = await fetch(oauthUrl, {
@@ -214,139 +262,130 @@ export default function GoogleCallbackPage() {
 
         if (!oauthResponse.ok) {
           const errorData = await oauthResponse.json().catch(() => ({}))
-          throw new Error(getErrorMessage(errorData.detail, 'Failed to authenticate'))
+          if (isInviteEmailMismatch(errorData.detail)) setInviteMismatch(true)
+          throw new Error(
+            isMemberLimitError(errorData.detail)
+              ? t('auth.invite_link.org_full')
+              : getErrorMessage(errorData.detail, t('auth.google_callback.authenticate_failed'), t),
+          )
         }
 
         const data = await oauthResponse.json()
 
+        // A Google account with 2FA enrolled gets a pending challenge instead of
+        // a session. Hand it to the login page, which owns the code form, the same
+        // handoff the admin magic-link consume endpoint uses.
+        // The destination lives in the state's callbackUrl, and the sign-in
+        // page is on the org's own site.
+        if (data.mfa_required && data.mfa_token) {
+          const targets = callbackTargets(callbackUrl, window.location.origin, getLEARNHOUSE_DOMAIN_VAL(), returnOrigin)
+          window.location.href = mfaLoginHref(targets, data.mfa_token)
+          return
+        }
+
         // Validate response structure
         if (!data.tokens?.access_token) {
-          throw new Error('Invalid response from server')
+          throw new Error(t('auth.google_callback.invalid_server_response'))
         }
+
+        // The sign-in accepted the invitation: straight to the org, not back to
+        // the invitation page (which would only say the link was used).
+        const destination =
+          inviteToken && data.invite_accepted !== false
+            ? callbackUrlToOrgRoot(callbackUrl, window.location.origin)
+            : callbackUrl
 
         // Sign in with the obtained tokens
         const result = await signIn('credentials', {
           redirect: false,
           sso: 'true',
           sso_access_token: data.tokens.access_token,
-          sso_refresh_token: data.tokens.refresh_token,
           sso_user: JSON.stringify(data.user),
           sso_expiry: data.tokens.expiry,
-          callbackUrl,
+          callbackUrl: destination,
         })
 
         if (result && !result.ok) {
-          throw new Error(result.error || 'Failed to complete sign in')
+          throw new Error(result.error || t('auth.google_callback.signin_failed'))
         }
 
         setStatus('success')
-        router.push(callbackUrl)
+        router.push(destination)
       } catch (err: any) {
         console.error('Google OAuth callback error:', err)
-        setError(err.message || 'Authentication failed')
-        setStatus('error')
+        fail(err.message || t('auth.google_callback.auth_failed'))
       }
     }
 
     handleCallback()
-  }, [searchParams, router, signIn])
+  }, [searchParams, router, signIn, t])
+
+  const targets = callbackTargets(
+    linkContext.callbackUrl,
+    typeof window === 'undefined' ? '' : window.location.origin,
+    getLEARNHOUSE_DOMAIN_VAL(),
+    linkContext.trustedOrigin,
+  )
+  const retryHref = callbackRetryHref(targets)
+  const homeHref = callbackHomeHref(targets)
 
   if (status === 'loading') {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="text-center">
-          <div className="flex justify-center mb-4">
-            <Loader2 className="w-12 h-12 text-gray-600 animate-spin" />
-          </div>
-          <h1 className="text-xl font-semibold text-gray-800 mb-2">
-            Completing sign in...
-          </h1>
-          <p className="text-gray-500">Please wait while we authenticate you.</p>
-        </div>
-      </div>
+      <AuthStatusScreen>
+        <AuthStatus loading title={t('auth.google_callback.completing')} description={t('auth.google_callback.please_wait')} />
+      </AuthStatusScreen>
     )
   }
 
   if (status === 'csrf_error') {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="text-center max-w-md mx-auto p-6">
-          <div className="flex justify-center mb-4">
-            <div className="p-3 bg-amber-100 rounded-full">
-              <ShieldAlert className="w-12 h-12 text-amber-600" />
-            </div>
-          </div>
-          <h1 className="text-xl font-semibold text-gray-800 mb-2">
-            Security Check Failed
-          </h1>
-          <p className="text-gray-600 mb-2">{error}</p>
-          <p className="text-gray-500 text-sm mb-6">
-            This can happen if the login session expired or if you followed an old link.
-            Please start the login process again.
-          </p>
-          <div className="space-y-3">
-            <Link
-              href="/login"
-              className="block w-full py-2 px-4 bg-black text-white rounded-md hover:bg-gray-800 transition-colors"
-            >
-              Go to Login
-            </Link>
-            <Link
-              href="/"
-              className="block w-full py-2 px-4 bg-gray-100 text-gray-700 rounded-md hover:bg-gray-200 transition-colors"
-            >
-              Go Home
-            </Link>
-          </div>
-        </div>
-      </div>
+      <AuthStatusScreen>
+        <AuthStatus
+          tone="warning"
+          icon={<ShieldWarning size={22} weight="duotone" />}
+          title={t('auth.google_callback.security_failed')}
+          description={
+            <>
+              <p>{error}</p>
+              <p className="mt-2 text-[13px] text-neutral-400">{t('auth.google_callback.security_hint')}</p>
+            </>
+          }
+        >
+          <a href={retryHref} className={authButtonClass('primary')}>
+            {t('auth.google_callback.go_to_login')}
+          </a>
+          <a href={homeHref} className={authButtonClass('secondary')}>
+            {t('auth.google_callback.go_home')}
+          </a>
+        </AuthStatus>
+      </AuthStatusScreen>
     )
   }
 
   if (status === 'error') {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="text-center max-w-md mx-auto p-6">
-          <div className="flex justify-center mb-4">
-            <div className="p-3 bg-red-100 rounded-full">
-              <AlertTriangle className="w-12 h-12 text-red-600" />
-            </div>
-          </div>
-          <h1 className="text-xl font-semibold text-gray-800 mb-2">
-            Authentication Failed
-          </h1>
-          <p className="text-gray-600 mb-6">{error}</p>
-          <div className="space-y-3">
-            <Link
-              href="/login"
-              className="block w-full py-2 px-4 bg-black text-white rounded-md hover:bg-gray-800 transition-colors"
-            >
-              Try Again
-            </Link>
-            <Link
-              href="/"
-              className="block w-full py-2 px-4 bg-gray-100 text-gray-700 rounded-md hover:bg-gray-200 transition-colors"
-            >
-              Go Home
-            </Link>
-          </div>
-        </div>
-      </div>
+      <AuthStatusScreen>
+        <AuthStatus
+          tone="danger"
+          icon={<WarningCircle size={22} weight="duotone" />}
+          title={inviteMismatch ? t('auth.google_callback.invite_mismatch_title') : t('auth.google_callback.auth_failed')}
+          description={error}
+        >
+          <a href={retryHref} className={authButtonClass('primary')}>
+            {inviteMismatch ? t('auth.google_callback.use_another_account') : t('auth.google_callback.try_again')}
+          </a>
+          <a href={homeHref} className={authButtonClass('secondary')}>
+            {t('auth.google_callback.go_home')}
+          </a>
+        </AuthStatus>
+      </AuthStatusScreen>
     )
   }
 
   // Success state - redirecting
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50">
-      <div className="text-center">
-        <div className="flex justify-center mb-4">
-          <Loader2 className="w-12 h-12 text-green-600 animate-spin" />
-        </div>
-        <h1 className="text-xl font-semibold text-gray-800 mb-2">
-          Success!
-        </h1>
-        <p className="text-gray-500">Redirecting you now...</p>
-      </div>
-    </div>
+    <AuthStatusScreen>
+      <AuthStatus tone="success" loading title={t('auth.google_callback.success')} description={t('auth.google_callback.redirecting')} />
+    </AuthStatusScreen>
   )
 }

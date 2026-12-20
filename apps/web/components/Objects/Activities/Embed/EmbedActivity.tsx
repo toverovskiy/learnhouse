@@ -1,51 +1,17 @@
 'use client'
 import React, { useState } from 'react'
-import { WarningCircle, Globe, FloppyDisk, SpinnerGap } from '@phosphor-icons/react'
+import { WarningCircle, Globe, FloppyDisk, SpinnerGap, ArrowSquareOut } from '@phosphor-icons/react'
 import { updateActivity } from '@services/courses/activities'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import toast from 'react-hot-toast'
+import { toEmbedUrl } from '@/lib/media/embedUrl'
+import { useUrlEmbedSandbox } from '@/lib/media/useUrlEmbedSandbox'
+import { safeExternalUrl } from '@services/security/url'
+import { useTranslation } from 'react-i18next'
 
-function toEmbedUrl(url: string): string {
-  // Google Docs/Sheets/Slides → preview
-  const googleDocMatch = url.match(
-    /^(https?:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[^/]+)/
-  )
-  if (googleDocMatch) {
-    return `${googleDocMatch[1]}/preview`
-  }
-
-  // Google Forms → embedded
-  const googleFormMatch = url.match(
-    /^(https?:\/\/docs\.google\.com\/forms\/d\/[^/]+)/
-  )
-  if (googleFormMatch) {
-    return `${googleFormMatch[1]}/viewform?embedded=true`
-  }
-
-  // Figma → embed host
-  if (/^https?:\/\/(www\.)?figma\.com\//.test(url)) {
-    return `https://www.figma.com/embed?embed_host=learnhouse&url=${encodeURIComponent(url)}`
-  }
-
-  // Loom → /share/ to /embed/
-  const loomMatch = url.match(/^(https?:\/\/www\.loom\.com)\/share\/(.+)$/)
-  if (loomMatch) {
-    return `${loomMatch[1]}/embed/${loomMatch[2]}`
-  }
-
-  // Canva design → embed
-  if (url.includes('canva.com/design/')) {
-    return url.includes('?') ? `${url}&embed` : `${url}?embed`
-  }
-
-  // Miro → embed
-  const miroMatch = url.match(/^(https?:\/\/miro\.com\/app\/board\/)(.+)$/)
-  if (miroMatch) {
-    return `https://miro.com/app/live-embed/${miroMatch[2]}`
-  }
-
-  return url
-}
+// Video hosts letterbox well at 16:9; documents, forms and slides are made for
+// a taller frame, which matters on a portrait phone.
+const VIDEO_EMBED = /(youtube(-nocookie)?\.com|youtu\.be|vimeo\.com|loom\.com|wistia\.(com|net)|dailymotion\.com)/i
 
 interface EmbedActivityProps {
   activity: any
@@ -54,45 +20,52 @@ interface EmbedActivityProps {
 }
 
 function EmbedActivity({ activity, editable = false, style }: EmbedActivityProps) {
+  const { t } = useTranslation()
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
   const embedUrl = activity.content?.embed_url || ''
 
   const [editUrl, setEditUrl] = useState(embedUrl)
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState(!embedUrl)
+  const [, setError] = useState(!embedUrl)
 
   const handleSaveUrl = async () => {
-    if (!editUrl.trim()) return
+    const validatedUrl = safeExternalUrl(editUrl)
+    if (!validatedUrl) {
+      toast.error(t('activities.embed_activity.invalid_url'))
+      return
+    }
     setSaving(true)
     try {
       await updateActivity(
-        { content: { embed_url: editUrl.trim() } },
+        { content: { embed_url: validatedUrl } },
         activity.activity_uuid,
         access_token
       )
-      toast.success('Embed URL updated')
+      toast.success(t('activities.embed_activity.updated'))
       setError(false)
     } catch {
-      toast.error('Failed to update URL')
+      toast.error(t('activities.embed_activity.update_failed'))
     } finally {
       setSaving(false)
     }
   }
 
-  const displayUrl = editable ? editUrl : embedUrl
+  const displayUrl = safeExternalUrl(editable ? editUrl : embedUrl)
+  const iframeSrc = displayUrl ? toEmbedUrl(displayUrl) : ''
+  const iframeSandbox = useUrlEmbedSandbox(iframeSrc)
 
   if (!displayUrl && !editable) {
     return (
       <div className="flex flex-col items-center justify-center py-20 gap-4">
         <WarningCircle size={40} className="text-red-400" />
-        <p className="text-sm text-gray-600">No embed URL configured</p>
+        <p className="text-sm text-gray-600">{t('activities.embed_activity.no_url')}</p>
       </div>
     )
   }
 
   return (
-    <div className="w-full px-6 py-6" style={style}>
+    <div className="w-full px-0 py-1 sm:px-6 sm:py-6" style={style}>
       {editable && (
         <div className="mb-6 flex items-center gap-3">
           <Globe size={20} weight="duotone" className="text-cyan-400 flex-shrink-0" />
@@ -105,7 +78,7 @@ function EmbedActivity({ activity, editable = false, style }: EmbedActivityProps
           />
           <button
             onClick={handleSaveUrl}
-            disabled={saving || editUrl.trim() === embedUrl}
+            disabled={saving || !safeExternalUrl(editUrl) || editUrl.trim() === embedUrl}
             className="inline-flex items-center gap-2 h-9 px-4 text-sm font-medium text-white bg-black rounded-lg hover:bg-gray-800 transition-colors disabled:opacity-50 flex-shrink-0"
           >
             {saving ? (
@@ -113,25 +86,42 @@ function EmbedActivity({ activity, editable = false, style }: EmbedActivityProps
             ) : (
               <FloppyDisk size={16} />
             )}
-            Save
+            {t('common.save')}
           </button>
         </div>
       )}
 
+      {displayUrl && !editable && !VIDEO_EMBED.test(iframeSrc) && (
+        // Embedded pages are cramped on a phone; offer the real thing too.
+        <div className="md:hidden mb-3 flex justify-end">
+          <a
+            href={displayUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="lh-press inline-flex h-11 items-center gap-1.5 rounded-full bg-gray-100 px-4 text-sm font-medium text-gray-700"
+          >
+            <ArrowSquareOut size={16} />
+            {t('activities.resource.open')}
+          </a>
+        </div>
+      )}
+
       {displayUrl ? (
-        <div className="w-full rounded-xl overflow-hidden nice-shadow" style={{ aspectRatio: '16/9' }}>
-          <iframe
-            src={toEmbedUrl(displayUrl)}
+        <div
+          className={`w-full rounded-xl overflow-hidden nice-shadow aspect-video ${VIDEO_EMBED.test(iframeSrc) ? '' : 'max-md:aspect-[4/5]'}`}
+        >
+          {iframeSandbox && <iframe
+            src={iframeSrc}
             className="w-full h-full border-0"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
             allowFullScreen
-            sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-presentation"
-          />
+            sandbox={iframeSandbox}
+          />}
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center py-20 gap-3 rounded-xl border-2 border-dashed border-gray-200">
           <Globe size={32} weight="duotone" className="text-gray-300" />
-          <p className="text-sm text-gray-400">Enter an embed URL above to preview</p>
+          <p className="text-sm text-gray-400">{t('activities.embed_activity.enter_url_hint')}</p>
         </div>
       )}
     </div>

@@ -1,6 +1,7 @@
 'use client'
 import React, { useState } from 'react'
 import { X } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
 import {
   Popover,
   PopoverContent,
@@ -25,6 +26,7 @@ interface EmojiPickerProps {
 }
 
 export function EmojiPicker({ value, onChange, triggerClassName, disabled = false }: EmojiPickerProps) {
+  const { t } = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
   const [activeCategory, setActiveCategory] = useState<string>('Smileys')
 
@@ -51,7 +53,7 @@ export function EmojiPicker({ value, onChange, triggerClassName, disabled = fals
               <span className="text-2xl">{value}</span>
               <button
                 onClick={handleClear}
-                className="absolute -top-2 -right-2 w-4 h-4 bg-gray-500 hover:bg-gray-600 text-white rounded-full flex items-center justify-center"
+                className="absolute -top-2 -end-2 w-4 h-4 bg-gray-500 hover:bg-gray-600 text-white rounded-full flex items-center justify-center"
               >
                 <X size={10} />
               </button>
@@ -109,7 +111,7 @@ export function EmojiPicker({ value, onChange, triggerClassName, disabled = fals
               }}
               className="w-full py-1.5 text-xs text-gray-500 hover:text-gray-700 hover:bg-gray-50 rounded-md transition-colors"
             >
-              Remove emoji
+              {t('communities.emoji_picker.remove')}
             </button>
           </div>
         )}

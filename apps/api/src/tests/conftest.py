@@ -6,6 +6,7 @@ and httpx AsyncClient for router tests. All integration tests use an
 in-memory SQLite database with JSONB-to-JSON remapping.
 """
 
+import copy
 import os
 import sys
 
@@ -14,6 +15,33 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 # Set testing environment variable to use SQLite (must be before any app imports)
 os.environ["TESTING"] = "true"
+
+# Pin the deployment mode to 'oss' for the whole suite.
+#
+# Unpinned, get_deployment_mode() resolves against the filesystem: 'oss' in CI
+# (no ee/ checkout) but potentially 'ee' on a developer machine with the
+# apps/api/ee symlink. That divergence hides EE-gating regressions locally.
+# Going through LEARNHOUSE_DISABLE_EE rather than patching
+# get_deployment_mode is deliberate: several modules import that symbol at
+# load time, so a patch would reach only the lazy importers and leave the
+# suite split-brained, silently relaxing the SaaS plan gates that key off the
+# same function. Tests that need 'saas' or 'ee' patch it explicitly.
+os.environ["LEARNHOUSE_DISABLE_EE"] = "1"
+
+# Pin the demo organization off for the whole suite.
+#
+# config.py calls load_dotenv() while parsing, so a developer running the local
+# demo stack has LEARNHOUSE_DEMO_ENABLED=1 in apps/api/.env and it leaks into
+# the test process. The demo scheduler then starts a background task, and
+# tests that assert on the application's task lifecycle fail on that machine
+# and nowhere else. Tests that need the feature on enable it themselves.
+os.environ["LEARNHOUSE_DEMO_ENABLED"] = "0"
+
+# The signup fake-email check does live DNS lookups; tests of it turn it on
+# themselves with a stubbed resolver.
+os.environ["LEARNHOUSE_FAKE_EMAIL_CHECK"] = "0"
+# Same for the test/demo org-name check: fixtures name orgs "Test Org".
+os.environ["LEARNHOUSE_ORG_NAME_CHECK"] = "0"
 
 # Set a valid JWT secret key for tests (must be at least 32 characters)
 os.environ["LEARNHOUSE_AUTH_JWT_SECRET_KEY"] = (
@@ -25,7 +53,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import JSON
+from sqlalchemy import JSON, create_engine
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -60,6 +88,9 @@ from src.db.users import AnonymousUser, PublicUser, User
 # ---------------------------------------------------------------------------
 # Rights helpers
 # ---------------------------------------------------------------------------
+
+# Fixtures shared by the invitation tests (world, quiet).
+pytest_plugins = ["src.tests.fixtures.invitations"]
 
 def _full_permission() -> Permission:
     return Permission(
@@ -144,21 +175,90 @@ USER_RIGHTS = Rights(
 # Database fixtures
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-async def engine():
-    """In-memory async SQLite engine with JSONB-to-JSON remapping."""
+_schema_cache: dict[frozenset[str], str] = {}
+
+
+def _sqlite_schema_script() -> str:
+    """The DDL that ``metadata.create_all`` emits on SQLite, as one script.
+
+    ``create_all`` compiles every table and probes for its existence one
+    statement at a time, which costs ~100ms per call. Every test that touches
+    the database used to pay that, and it was most of the suite's runtime.
+    Running it once on a throwaway sync engine and replaying what SQLite stored
+    gives each test an identical schema for a few milliseconds.
+
+    Keyed on the registered table names: model modules imported lazily by a
+    test add tables to the metadata, and the next engine must include them.
+    """
     for table in SQLModel.metadata.tables.values():
         for col in table.columns:
             if isinstance(col.type, JSONB):
                 col.type = JSON()
 
+    key = frozenset(SQLModel.metadata.tables)
+    script = _schema_cache.get(key)
+    if script is None:
+        sync_engine = create_engine("sqlite://")
+        SQLModel.metadata.create_all(sync_engine)
+        with sync_engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT sql FROM sqlite_master "
+                "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+            ).all()
+        sync_engine.dispose()
+        script = ";\n".join(row[0] for row in rows) + ";"
+        _schema_cache[key] = script
+    return script
+
+
+async def create_test_engine():
+    """In-memory async SQLite engine with the full schema already created."""
+    script = _sqlite_schema_script()
     eng = create_async_engine(
         "sqlite+aiosqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    async with eng.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
+    async with eng.connect() as conn:
+        raw = await conn.get_raw_connection()
+        await raw.driver_connection.executescript(script)
+    return eng
+
+
+_data_snapshots: dict[str, tuple[str, object]] = {}
+
+
+async def build_once(engine, db, key: str, build):
+    """Run ``build(db)`` once per test process and replay its rows afterwards.
+
+    For fixtures that write thousands of rows through the real code (the demo
+    sync takes ~10s), every test after the first gets the same database
+    contents from a SQL dump in milliseconds. Returns a deep copy of what
+    ``build`` returned. Must be called before the session has done anything
+    else, since the replay runs on the engine's single connection.
+    """
+    cached = _data_snapshots.get(key)
+    if cached is None:
+        result = await build(db)
+        async with engine.connect() as conn:
+            raw = await conn.get_raw_connection()
+            statements = [s async for s in raw.driver_connection.iterdump()]
+        # The schema is already there on a fresh engine; keep only the rows.
+        rows = "\n".join(s for s in statements if not s.startswith("CREATE "))
+        _data_snapshots[key] = (rows, result)
+        return result
+
+    rows, result = cached
+    async with engine.connect() as conn:
+        raw = await conn.get_raw_connection()
+        await raw.driver_connection.executescript(rows)
+    return copy.deepcopy(result)
+
+
+@pytest.fixture
+async def engine():
+    """In-memory async SQLite engine with JSONB-to-JSON remapping."""
+    eng = await create_test_engine()
     yield eng
     await eng.dispose()
 
@@ -459,6 +559,64 @@ async def folder(db, org, course):
 # Request / bypass fixtures
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def no_legacy_link_markers():
+    """Keep sign-in link redemption off any real Redis.
+
+    The single-use record is the database; the legacy Redis markers are a
+    best-effort rollout bridge. Reaching a local Redis from tests would leak
+    "spent" markers between tests that reuse a jti. Tests of the bridge patch
+    ``_legacy_redis`` themselves.
+    """
+    with patch("src.services.auth.link_tokens._legacy_redis", return_value=None):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def analytics_queue():
+    """Collect the events ``track()`` sends instead of handing them to EE.
+
+    ``track()`` forwards every event to the Enterprise Edition, which stores
+    it. Here each call is kept as a dict of its arguments (``event_name``,
+    ``org_id``, ``user_id``, ``properties``...), in order, for tests that want
+    to look at them; nothing reaches EE even when it is installed. The EE
+    suite overrides this fixture with one that yields its writer's queue.
+    """
+    queue: list[dict] = []
+
+    async def record(**event) -> None:
+        queue.append(event)
+
+    with patch("src.services.analytics.analytics.track_ee_analytics_event", new=record):
+        yield queue
+
+
+@pytest.fixture(autouse=True)
+def rag_dispatch():
+    """Keep content saves from starting real AI indexing runs.
+
+    Every content mutation schedules re-indexing; unpatched, that would reach
+    Redis or start a background run against the app database. The mock
+    records what would have been scheduled.
+    """
+    with patch("src.services.ai.rag.queue._dispatch") as dispatch:
+        yield dispatch
+
+
+@pytest.fixture(autouse=True)
+def no_ai_acting_user():
+    """Start every test with no AI acting user.
+
+    ``enforce_ai_rate_limit`` records the caller in a ContextVar. A sync test
+    that calls it sets the variable in the main thread's context, where it
+    stays for every later test on that worker; the AI credit tests then hit
+    the demo-visitor branch and fail depending on test order.
+    """
+    from src.services.security.rate_limiting import ai_acting_user
+
+    ai_acting_user.set(None)
+
+
 @pytest.fixture
 def mock_request():
     """Minimal Starlette Request for passing to service functions."""
@@ -500,3 +658,63 @@ def bypass_analytics():
         new_callable=AsyncMock,
     ) as mock:
         yield mock
+
+
+class AICreditSpy:
+    """Records what AI charges reserve, refund and settle (see ``ai_credit_spy``)."""
+
+    def __init__(self):
+        self.reserved: list[tuple[int, int]] = []
+        self.refunded: list[tuple[int, int]] = []
+        self.extra: list[tuple[int, int]] = []
+        self.settled: list = []  # Meter objects, in settlement order
+        self.reserve_error: Exception | None = None
+
+    @property
+    def features(self) -> list[str]:
+        return [m.feature for m in self.settled]
+
+    @property
+    def last(self):
+        return self.settled[-1]
+
+    def charged(self, feature: str | None = None) -> int:
+        return sum(m.credits for m in self.settled if feature is None or m.feature == feature)
+
+
+@pytest.fixture
+def ai_credit_spy():
+    """Fakes the Redis credit store under ``src.services.ai.metering`` (reserve,
+    refund, settlement charge, limits, idempotency lock) and the usage ledger,
+    and records every settled charge. Set ``spy.reserve_error`` to make the
+    reservation fail (e.g. ``HTTPException(403)`` for "out of credits")."""
+    spy = AICreditSpy()
+
+    async def reserve(org_id, db_session=None, amount=1):
+        if spy.reserve_error is not None:
+            raise spy.reserve_error
+        spy.reserved.append((org_id, amount))
+        return amount
+
+    def refund(org_id, amount=1):
+        spy.refunded.append((org_id, amount))
+        return 0
+
+    def up_to(org_id, amount, limits=None):
+        spy.extra.append((org_id, amount))
+        return amount
+
+    async def limits(org_id, db_session):
+        return {"base": 0, "extra": 0, "unlimited": True}
+
+    async def ledger(meter):
+        spy.settled.append(meter)
+
+    with patch("src.security.features_utils.usage.reserve_ai_credit", reserve), \
+         patch("src.security.features_utils.usage.refund_ai_credit", refund), \
+         patch("src.security.features_utils.usage.charge_ai_credit_up_to", up_to), \
+         patch("src.security.features_utils.usage.ai_credit_limits", limits), \
+         patch("src.services.ai.metering._write_ledger", ledger), \
+         patch("src.services.ai.metering._take_lock", lambda key: None), \
+         patch("src.services.ai.metering._forget_lock", lambda key: None):
+        yield spy

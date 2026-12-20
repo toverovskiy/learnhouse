@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -49,6 +49,20 @@ def _make_response(status_code, *, body="ok", peer=("93.184.216.34", 443)):
     )
 
 
+# Captured before any patching so a patched `httpx.AsyncClient` can never leak
+# into the mock-transport clients built below.
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+def _mock_transport_client(handler):
+    """A real AsyncClient whose requests are served by ``handler``.
+
+    Delivery streams the response (``client.stream``), so the client has to be
+    a genuine httpx client rather than a mock with a ``post`` attribute.
+    """
+    return _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler))
+
+
 def _make_fake_session_factory(db):
     """Return an async context manager factory that yields the test db session."""
     @asynccontextmanager
@@ -68,6 +82,27 @@ def reset_dispatch_state():
 
 class TestWebhookDispatchHelpers:
     @pytest.mark.asyncio
+    async def test_read_capped_body_ignores_a_non_numeric_content_length(self):
+        """A garbage Content-Length is a hint we cannot use, not a reason to
+        drop the body; the streamed read below is what actually enforces the
+        cap."""
+        response = httpx.Response(
+            200, headers={"content-length": "not-a-number"}, content=b"payload"
+        )
+
+        assert await dispatch._read_capped_body(response) == "payload"
+
+    @pytest.mark.asyncio
+    async def test_read_capped_body_skips_a_body_that_declares_itself_too_large(self):
+        response = httpx.Response(
+            200,
+            headers={"content-length": str(dispatch.MAX_RESPONSE_BYTES + 1)},
+            content=b"payload",
+        )
+
+        assert await dispatch._read_capped_body(response) == ""
+
+    @pytest.mark.asyncio
     async def test_get_webhook_client_is_singleton_and_close_resets(self):
         fake_client = MagicMock()
         fake_client.aclose = AsyncMock()
@@ -82,6 +117,7 @@ class TestWebhookDispatchHelpers:
             assert first is fake_client
             assert second is fake_client
             mock_client_cls.assert_called_once_with(
+                transport=ANY,
                 timeout=10.0,
                 follow_redirects=False,
                 headers={"User-Agent": "LearnHouse-Webhooks/1.0"},
@@ -225,6 +261,37 @@ class TestWebhookDispatchHelpers:
         mock_error.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_a_slow_endpoint_does_not_hold_back_the_others(self, db, org, admin_user):
+        import asyncio
+
+        await _make_endpoint(db, org, admin_user, webhook_uuid="slow", events=["course_created"])
+        await _make_endpoint(db, org, admin_user, webhook_uuid="fast", events=["course_created"])
+        fast_done = asyncio.Event()
+        failures = []
+
+        async def deliver(ep, *args):
+            if ep.webhook_uuid == "slow":
+                # Waits on the other endpoint: deadlocks if delivery is serial.
+                try:
+                    await asyncio.wait_for(fast_done.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    failures.append("fast endpoint waited for the slow one")
+                raise RuntimeError("slow endpoint gave up")
+            fast_done.set()
+
+        with patch(
+            "src.services.webhooks.dispatch._async_session_factory",
+            _make_fake_session_factory(db),
+        ), patch(
+            "src.services.webhooks.dispatch._deliver_to_endpoint", side_effect=deliver,
+        ), patch("src.services.webhooks.dispatch.logger.error") as mock_error:
+            await dispatch._deliver_webhooks("course_created", org.id, {}, None)
+
+        assert failures == []
+        assert fast_done.is_set()
+        mock_error.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_deliver_webhooks_logs_warning_on_session_failure(self):
         broken_factory = MagicMock(side_effect=RuntimeError("boom"))
 
@@ -253,13 +320,15 @@ class TestWebhookDispatchHelpers:
             secret_encrypted="encrypted-secret",
             events=["course_created"],
         )
-        client = MagicMock()
-        client.post = AsyncMock(
-            side_effect=[
-                _make_response(500, body="first failure"),
-                _make_response(200, body="second success"),
-            ]
-        )
+        attempts = []
+
+        def handler(request):
+            attempts.append(request)
+            if len(attempts) == 1:
+                return httpx.Response(500, content=b"first failure")
+            return httpx.Response(200, content=b"second success")
+
+        client = _mock_transport_client(handler)
 
         with patch(
             "src.services.webhooks.dispatch._async_session_factory",
@@ -292,7 +361,9 @@ class TestWebhookDispatchHelpers:
                 {"course_uuid": "course_123"},
             )
 
-        assert client.post.await_count == 2
+        await client.aclose()
+
+        assert len(attempts) == 2
         mock_sleep.assert_awaited_once_with(1)
         mock_prune.assert_awaited_once_with(endpoint.id)
 
@@ -330,8 +401,13 @@ class TestWebhookDispatchHelpers:
             secret_encrypted="encrypted-secret",
             events=["course_created"],
         )
-        client = MagicMock()
-        client.post = AsyncMock(return_value=_make_response(200, body="ok"))
+        attempts = []
+
+        def handler(request):
+            attempts.append(request)
+            return httpx.Response(200, content=b"ok")
+
+        client = _mock_transport_client(handler)
 
         with patch(
             "src.services.webhooks.dispatch._async_session_factory",
@@ -371,7 +447,11 @@ class TestWebhookDispatchHelpers:
                 {"course_uuid": "course_123"},
             )
 
-        assert client.post.await_count == 3
+        await client.aclose()
+
+        # No request at all for the endpoint whose secret would not decrypt;
+        # three (retried) requests for the one blocked by the peer check.
+        assert len(attempts) == 3
 
         decrypt_logs = (
             await db.execute(
@@ -391,7 +471,7 @@ class TestWebhookDispatchHelpers:
         ).scalars().all()
         assert len(ssrf_logs) == 3
         assert all(log.success is False for log in ssrf_logs)
-        assert all(log.error_message.startswith("SSRF guard: ") for log in ssrf_logs)
+        assert all(log.error_message == dispatch._SSRF_BLOCKED_MESSAGE for log in ssrf_logs)
 
     @pytest.mark.asyncio
     async def test_deliver_to_endpoint_handles_ssrf_resolution_failure(self, db):
@@ -444,7 +524,7 @@ class TestWebhookDispatchHelpers:
         ).scalars().all()
         assert len(logs) == 3
         assert all(log.success is False for log in logs)
-        assert all("SSRF guard: blocked hostname" == log.error_message for log in logs)
+        assert all(log.error_message == dispatch._SSRF_BLOCKED_MESSAGE for log in logs)
 
     @pytest.mark.asyncio
     async def test_deliver_to_endpoint_handles_generic_exception(self, db):
@@ -455,8 +535,13 @@ class TestWebhookDispatchHelpers:
             secret_encrypted="encrypted-secret",
             events=["course_created"],
         )
-        client = MagicMock()
-        client.post = AsyncMock(side_effect=RuntimeError("socket closed"))
+        attempts = []
+
+        def handler(request):
+            attempts.append(request)
+            raise RuntimeError("socket closed")
+
+        client = _mock_transport_client(handler)
 
         with patch(
             "src.services.webhooks.dispatch._async_session_factory",
@@ -487,7 +572,9 @@ class TestWebhookDispatchHelpers:
                 {"course_uuid": "course_123"},
             )
 
-        assert client.post.await_count == 3
+        await client.aclose()
+
+        assert len(attempts) == 3
         assert mock_sleep.await_count == 2
 
         logs = (
@@ -566,3 +653,31 @@ class TestWebhookDispatchHelpers:
             )
         ).scalars().all()
         assert len(remaining) == 1
+
+
+@pytest.mark.asyncio
+async def test_deliver_webhooks_stops_once_the_plan_lapses(db, org, admin_user):
+    await _make_endpoint(db, org, admin_user, webhook_uuid="lapsed", events=["course_created"])
+
+    with patch(
+        "src.services.webhooks.dispatch._async_session_factory",
+        _make_fake_session_factory(db),
+    ), patch.object(
+        dispatch, "_org_plan_includes_webhooks", new=AsyncMock(return_value=False)
+    ), patch(
+        "src.services.webhooks.dispatch._deliver_to_endpoint", new_callable=AsyncMock,
+    ) as mock_deliver:
+        await dispatch._deliver_webhooks("course_created", org.id, {}, None)
+
+    mock_deliver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plan_lookup_error_keeps_delivering(db, org):
+    # Only a definite "not entitled" stops delivery; a broken lookup does not.
+    with patch(
+        "src.security.features_utils.plan_check.check_org_plan",
+        new=AsyncMock(side_effect=RuntimeError("db down")),
+    ), patch.object(dispatch.logger, "warning") as warning:
+        assert await dispatch._org_plan_includes_webhooks(org.id, db) is True
+    assert warning.call_count == 1

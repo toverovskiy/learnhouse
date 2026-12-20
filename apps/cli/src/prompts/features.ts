@@ -16,11 +16,12 @@ export interface FeaturesConfig {
   s3Enabled: boolean
   s3BucketName?: string
   s3EndpointUrl?: string
+  s3AccessKeyId?: string
+  s3SecretAccessKey?: string
+  s3Region?: string
   googleOAuthEnabled: boolean
   googleClientId?: string
   googleClientSecret?: string
-  unsplashEnabled: boolean
-  unsplashAccessKey?: string
 }
 
 export async function promptFeatures(): Promise<FeaturesConfig> {
@@ -31,7 +32,6 @@ export async function promptFeatures(): Promise<FeaturesConfig> {
       { value: 'email', label: 'Email (Resend or SMTP)' },
       { value: 's3', label: 'S3 Storage' },
       { value: 'google', label: 'Google OAuth' },
-      { value: 'unsplash', label: 'Unsplash Images' },
     ],
     required: false,
   })
@@ -43,15 +43,14 @@ export async function promptFeatures(): Promise<FeaturesConfig> {
     emailEnabled: features.includes('email'),
     s3Enabled: features.includes('s3'),
     googleOAuthEnabled: features.includes('google'),
-    unsplashEnabled: features.includes('unsplash'),
   }
 
   if (config.aiEnabled) {
     p.log.info('Configure AI (Gemini)')
-    const key = await p.text({
+    // password(): API keys and secrets are not echoed to the terminal / scrollback
+    const key = await p.password({
       message: 'Gemini API key?',
-      placeholder: 'AIza...',
-      validate: validateRequired,
+      validate: (v) => validateRequired(v ?? ''),
     })
     if (p.isCancel(key)) { p.cancel(); process.exit(0) }
     config.geminiApiKey = key as string
@@ -70,10 +69,9 @@ export async function promptFeatures(): Promise<FeaturesConfig> {
 
     if (config.emailProvider === 'resend') {
       p.log.info('Configure Email (Resend)')
-      const key = await p.text({
+      const key = await p.password({
         message: 'Resend API key?',
-        placeholder: 're_...',
-        validate: validateRequired,
+        validate: (v) => validateRequired(v ?? ''),
       })
       if (p.isCancel(key)) { p.cancel(); process.exit(0) }
       config.resendApiKey = key as string
@@ -104,7 +102,7 @@ export async function promptFeatures(): Promise<FeaturesConfig> {
 
       const password = await p.password({
         message: 'SMTP password?',
-        validate: validateRequired,
+        validate: (v) => validateRequired(v ?? ''),
       })
       if (p.isCancel(password)) { p.cancel(); process.exit(0) }
       config.smtpPassword = password as string
@@ -141,6 +139,27 @@ export async function promptFeatures(): Promise<FeaturesConfig> {
     })
     if (p.isCancel(endpoint)) { p.cancel(); process.exit(0) }
     if (endpoint) config.s3EndpointUrl = endpoint as string
+
+    const region = await p.text({
+      message: 'S3 region? (leave empty for us-east-1 or a provider that ignores it)',
+      placeholder: 'us-east-1',
+    })
+    if (p.isCancel(region)) { p.cancel(); process.exit(0) }
+    if (region) config.s3Region = region as string
+
+    const accessKeyId = await p.text({
+      message: 'S3 access key ID? (leave empty to use the host\'s credentials, e.g. an instance role)',
+    })
+    if (p.isCancel(accessKeyId)) { p.cancel(); process.exit(0) }
+    if (accessKeyId) {
+      config.s3AccessKeyId = accessKeyId as string
+      const secret = await p.password({
+        message: 'S3 secret access key?',
+        validate: (v) => validateRequired(v ?? ''),
+      })
+      if (p.isCancel(secret)) { p.cancel(); process.exit(0) }
+      config.s3SecretAccessKey = secret as string
+    }
   }
 
   if (config.googleOAuthEnabled) {
@@ -152,22 +171,12 @@ export async function promptFeatures(): Promise<FeaturesConfig> {
     if (p.isCancel(clientId)) { p.cancel(); process.exit(0) }
     config.googleClientId = clientId as string
 
-    const clientSecret = await p.text({
+    const clientSecret = await p.password({
       message: 'Google Client Secret?',
-      validate: validateRequired,
+      validate: (v) => validateRequired(v ?? ''),
     })
     if (p.isCancel(clientSecret)) { p.cancel(); process.exit(0) }
     config.googleClientSecret = clientSecret as string
-  }
-
-  if (config.unsplashEnabled) {
-    p.log.info('Configure Unsplash')
-    const key = await p.text({
-      message: 'Unsplash Access Key?',
-      validate: validateRequired,
-    })
-    if (p.isCancel(key)) { p.cancel(); process.exit(0) }
-    config.unsplashAccessKey = key as string
   }
 
   return config

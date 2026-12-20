@@ -13,18 +13,19 @@ import { DiscussionWithAuthor, getDiscussions } from '@services/communities/disc
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { useQuery } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
+import { threadPath } from '@/lib/seo/paths'
 
-interface CourseCommunitySection {
+interface CourseCommunitySectionProps {
   courseUuid: string
   orgslug: string
 }
 
-export function CourseCommunitySection({ courseUuid, orgslug }: CourseCommunitySection) {
+export function CourseCommunitySection({ courseUuid, orgslug }: CourseCommunitySectionProps) {
   const { t } = useTranslation()
   const session = useLHSession() as any
   const accessToken = session?.data?.tokens?.access_token
 
-  // TanStack Query for community data — cached across navigations within the same course
+  // TanStack Query for community data, cached across navigations within the same course
   const { data: community } = useQuery<Community | null>({
     queryKey: queryKeys.community.byCourse(courseUuid),
     queryFn: () => getCommunityByCourse(courseUuid, null, accessToken),
@@ -32,7 +33,7 @@ export function CourseCommunitySection({ courseUuid, orgslug }: CourseCommunityS
     staleTime: 60_000,
   })
 
-  // TanStack Query for discussions — only fetch when community is loaded
+  // TanStack Query for discussions; only fetch when community is loaded
   const communityUuid = community?.community_uuid
   const { data: discussions } = useQuery<DiscussionWithAuthor[]>({
     queryKey: queryKeys.community.discussions(communityUuid ?? '', 'recent', 1),
@@ -94,7 +95,7 @@ export function CourseCommunitySection({ courseUuid, orgslug }: CourseCommunityS
               return (
                 <Link
                   key={discussion.discussion_uuid}
-                  href={getUriWithOrg(orgslug, `/community/${communityId}/discussion/${discussionId}`)}
+                  href={getUriWithOrg(orgslug, discussion.id ? threadPath(communityId, discussion) : `/community/${communityId}/discussion/${discussionId}`)}
                   className="block p-4 hover:bg-gray-50 transition-colors"
                 >
                   <div className="flex items-start gap-3">
@@ -105,7 +106,7 @@ export function CourseCommunitySection({ courseUuid, orgslug }: CourseCommunityS
                       </span>
                     </div>
                     <div className="flex-1 min-w-0">
-                      <h4 className="font-medium text-gray-900 line-clamp-1">
+                      <h4 className="font-medium text-gray-900 line-clamp-1" dir="auto">
                         {discussion.title}
                       </h4>
                       <p className="text-xs text-gray-400 mt-1">

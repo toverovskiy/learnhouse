@@ -1,8 +1,8 @@
-FROM oven/bun:1-alpine AS base
+FROM oven/bun:1.4.5-alpine AS base
 
 # Install dependencies only when needed
 FROM base AS deps
-RUN apk update && apk add --no-cache libc6-compat && rm -rf /var/cache/apk/*
+RUN apk upgrade --no-cache && apk add --no-cache libc6-compat
 WORKDIR /app
 
 COPY package.json bun.lock* ./
@@ -18,17 +18,23 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 RUN rm -f .env*
 
-# Remove Enterprise Edition folder for public/OSS builds
+# Remove Enterprise Edition folder for public/OSS builds, and drop an ee
+# symlink that does not resolve inside the image (it points outside the build
+# context), which would otherwise fail the build
 ARG LEARNHOUSE_PUBLIC=false
-RUN if [ "$LEARNHOUSE_PUBLIC" = "true" ]; then rm -rf /app/ee; fi
+RUN if [ "$LEARNHOUSE_PUBLIC" = "true" ] || { [ -L /app/ee ] && [ ! -e /app/ee ]; }; then rm -rf /app/ee; fi
 
-RUN bun run build
+# Commit sha from CI; lets Next tell deploys apart (see generateBuildId)
+ARG BUILD_ID
+ENV BUILD_ID=$BUILD_ID
+# Type checking the whole app needs more than Node's default 4 GB heap.
+RUN NODE_OPTIONS=--max-old-space-size=6144 bun run build
 
-# Production image — use Node for the Next.js standalone server
-FROM node:24-alpine AS runner
+# Production image: the Next.js standalone server runs on Bun
+FROM oven/bun:1.4.5-alpine AS runner
 WORKDIR /app
 
-RUN apk update && apk add --no-cache curl && rm -rf /var/cache/apk/*
+RUN apk upgrade --no-cache && apk add --no-cache curl
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1

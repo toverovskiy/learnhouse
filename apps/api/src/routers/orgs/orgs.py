@@ -1,5 +1,6 @@
 from typing import List, Literal, Optional, Union
 from fastapi import APIRouter, Depends, Request, UploadFile, Query, Path, HTTPException
+from pydantic import BaseModel, ConfigDict, Field as PydanticField
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.services.orgs.invites import (
     create_invite_code,
@@ -8,6 +9,8 @@ from src.services.orgs.invites import (
     get_invite_codes,
 )
 from src.services.orgs.join import JoinOrg, join_org
+from src.services.orgs.member_enrollments import MemberEnrollmentResult, enroll_org_member
+from src.services.orgs.member_profiles import parse_attribute_filters
 from src.services.orgs.users import (
     export_organization_users_csv,
     get_list_of_invited_users,
@@ -44,6 +47,7 @@ from src.services.orgs.orgs import (
     update_org_preview,
     update_org_signup_mechanism,
     update_org_ai_config,
+    update_org_ai_settings,
     update_org_communities_config,
     update_org_payments_config,
     update_org_folders_config,
@@ -52,22 +56,29 @@ from src.services.orgs.orgs import (
     update_org_podcasts_config,
     update_org_boards_config,
     update_org_playgrounds_config,
+    update_org_feature_toggle,
     update_org_color_config,
     update_org_font_config,
     update_org_footer_text_config,
+    update_org_email_sender_name_config,
     update_org_default_language_config,
     update_org_watermark_config,
     update_org_thumbnail,
     update_org_landing,
     upload_org_landing_content_service,
     update_org_auth_branding_config,
+    update_org_course_end_config,
     update_org_menu_config,
+    update_org_signup_fields_config,
     upload_org_auth_background_service,
     update_org_seo_config,
     upload_org_og_image_service,
     update_org_favicon,
+    update_org_square_logo,
 )
 from src.db.organization_config import AuthBrandingConfig, SeoOrgConfig
+from src.services.orgs.theme import update_org_theme_config
+from src.security.session_context import refuse_lms_session
 
 
 router = APIRouter()
@@ -98,6 +109,7 @@ async def api_create_org(
     """
     Create new organization
     """
+    refuse_lms_session()
     return await create_org(request, org_object, current_user, db_session)
 
 
@@ -122,6 +134,7 @@ async def api_create_org_withconfig(
     """
     Create new organization
     """
+    refuse_lms_session()
     # SECURITY: create_org_with_config() persists the client-supplied config
     # verbatim. The config carries the org's billing plan (cloud.plan), so a
     # self-service caller could otherwise mint a free "enterprise"/"pro" org and
@@ -219,6 +232,11 @@ async def api_get_org_users(
     sort_order: Optional[Literal["asc", "desc"]] = Query(default="desc", description="Sort order for join date"),
     role_id: Optional[int] = Query(default=None, description="Filter by role ID"),
     status: Optional[Literal["verified", "unverified"]] = Query(default=None, description="Filter by verification status"),
+    department: Optional[str] = Query(default=None, max_length=200, description="Filter by department (people data)"),
+    manager_id: Optional[int] = Query(default=None, description="Only this manager's direct and indirect reports"),
+    no_manager: bool = Query(default=False, description="Only members without a manager"),
+    my_reports: bool = Query(default=False, description="Only the caller's direct and indirect reports"),
+    attribute: list[str] = Query(default=[], max_length=5, description="Custom people attribute filters, as key=value"),
     current_user: PublicUser = Depends(get_authenticated_user),
     db_session: AsyncSession = Depends(get_db_session),
 ):
@@ -233,6 +251,8 @@ async def api_get_org_users(
     return await get_organization_users(
         request, org_id, db_session, current_user, page, limit, search,
         usergroup_id, usergroup_filter, sort_order or "desc", role_id, status,
+        department=department, manager_id=manager_id, no_manager=no_manager, my_reports=my_reports,
+        attributes=parse_attribute_filters(attribute),
     )
 
 
@@ -256,6 +276,7 @@ async def api_join_an_org(
     """
     Get single Org by ID
     """
+    refuse_lms_session()
     # SECURITY: the downstream join_org() trusts the body-supplied user_id and
     # joins THAT user into the org without verifying it is the caller. Without
     # this guard any authenticated user could force-add (or, on an "open" org,
@@ -296,6 +317,36 @@ async def api_update_user_role(
     return await update_user_role(
         request, org_id, user_id, role_uuid, db_session, current_user
     )
+
+
+@router.post(
+    "/{org_id}/users/{user_id}/enrollments/{course_uuid}",
+    response_model=MemberEnrollmentResult,
+    summary="Enroll a member in a course",
+    description=(
+        "Enroll a member of the organization in one of its courses on their behalf, "
+        "from a signed-in admin or maintainer session. API tokens use the admin "
+        "enrollments endpoint instead."
+    ),
+    responses={
+        200: {"description": "Member enrolled.", "model": MemberEnrollmentResult},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an admin or maintainer of this organization"},
+        404: {"description": "User is not a member, or course not found in this organization"},
+        409: {"description": "User is already enrolled in this course"},
+    },
+)
+async def api_enroll_org_member(
+    org_id: int,
+    user_id: int,
+    course_uuid: str,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> MemberEnrollmentResult:
+    """
+    Enroll a member in a course
+    """
+    return await enroll_org_member(org_id, user_id, course_uuid, current_user, db_session)
 
 
 @router.delete(
@@ -408,7 +459,7 @@ async def api_remove_user_from_org(
     "/{org_id}/leave",
     summary="Leave an organization",
     description=(
-        "Remove the CURRENT (authenticated) user's own membership in the org — "
+        "Remove the CURRENT (authenticated) user's own membership in the org; "
         "self-service, no admin rights required. The last remaining admin cannot "
         "leave (they must transfer ownership or delete the org)."
     ),
@@ -425,6 +476,7 @@ async def api_leave_org(
     current_user: PublicUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ):
+    refuse_lms_session()
     return await leave_org(request, org_id, db_session, current_user)
 
 
@@ -484,6 +536,77 @@ async def api_update_org_ai_config(
     """
     return await update_org_ai_config(
         request, ai_enabled, org_id, current_user, db_session, copilot_enabled=copilot_enabled
+    )
+
+
+class AISettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ai_enabled: Optional[bool] = None
+    features: dict[str, bool] = PydanticField(default_factory=dict)
+    ask_ai_staff_only: Optional[bool] = None
+    monthly_credit_cap: Optional[int] = PydanticField(default=None, ge=0, le=10_000_000)
+
+
+@feature_config_router.get(
+    "/{org_id}/config/ai/settings",
+    summary="Get organization AI settings",
+    description="The AI master switch, one switch per AI feature (with its group), who may use Ask AI and the monthly credit cap. Admin only.",
+    responses={
+        200: {"description": "AI settings."},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_get_org_ai_settings(
+    org_id: int,
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    # Admin only: feature_config_router depends on require_org_admin (401 for
+    # anonymous callers, 403 for non-admins and other orgs, acting user for
+    # impersonation). Members get only the booleans in the org payload
+    # (config.resolved_ai, see public_ai_state).
+    from src.security.features_utils.ai_features import AI_FEATURES, resolve_ai_settings
+    from src.services.orgs.org_config_lookup import get_session_org_config
+
+    row = await get_session_org_config(db_session, org_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Organization config not found")
+    return {
+        **resolve_ai_settings(row.config or {}, org_id),
+        "catalog": [{"key": f.key, "group": f.group, "edition": f.edition} for f in AI_FEATURES],
+    }
+
+
+@feature_config_router.put(
+    "/{org_id}/config/ai/settings",
+    summary="Update organization AI settings",
+    description=(
+        "Turn AI or single AI features on or off, limit Ask AI to course staff and set a "
+        "monthly credit cap (0 = none). Omitted fields keep their value. Admin only."
+    ),
+    responses={
+        200: {"description": "The updated AI settings."},
+        400: {"description": "Unknown feature or invalid value"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_ai_settings(
+    request: Request,
+    org_id: int,
+    body: AISettingsUpdate,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    return await update_org_ai_settings(
+        request, org_id, current_user, db_session,
+        ai_enabled=body.ai_enabled,
+        features=body.features,
+        ask_ai_staff_only=body.ask_ai_staff_only,
+        monthly_credit_cap=body.monthly_credit_cap,
     )
 
 
@@ -696,6 +819,38 @@ async def api_update_org_playgrounds_config(
     )
 
 
+@feature_config_router.put(
+    "/{org_id}/config/features/{feature}",
+    summary="Turn an organization feature on or off",
+    description=(
+        "Turn one optional feature (boards, communities, folders, live_sessions, "
+        "paths, payments, playgrounds, podcasts) on or off for the organization. "
+        "A feature the plan does not include stays unavailable. Admin only."
+    ),
+    responses={
+        200: {"description": "Feature configuration updated."},
+        400: {"description": "Feature cannot be toggled"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_feature_toggle(
+    request: Request,
+    org_id: int,
+    feature: str,
+    enabled: bool,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Turn an optional organization feature on or off (admin-only)
+    """
+    return await update_org_feature_toggle(
+        request, feature, enabled, org_id, current_user, db_session
+    )
+
+
 @router.put(
     "/{org_id}/config/color",
     summary="Update organization color",
@@ -749,6 +904,38 @@ async def api_update_org_font_config(
 
 
 @router.put(
+    "/{org_id}/config/theme",
+    summary="Update organization theme",
+    description=(
+        "Save the learner-facing theme in one write: brand color, body font and the "
+        "theme options (accent, header style, corner radius, heading font, button and "
+        "card style, density, background). Colors must be hex, fonts Google Fonts "
+        "family names, everything else one of the documented values."
+    ),
+    responses={
+        200: {"description": "Theme configuration updated."},
+        400: {"description": "Invalid theme, such as a non-hex color or an unknown option"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_theme_config(
+    request: Request,
+    org_id: int,
+    theme_config: dict,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Update organization theme (admin-only)
+    """
+    return await update_org_theme_config(
+        request, theme_config, org_id, current_user, db_session
+    )
+
+
+@router.put(
     "/{org_id}/config/footer_text",
     summary="Update organization footer text",
     description="Update the organization's footer text used across learner-facing pages.",
@@ -771,6 +958,38 @@ async def api_update_org_footer_text_config(
     """
     return await update_org_footer_text_config(
         request, footer_text, org_id, current_user, db_session
+    )
+
+
+@router.put(
+    "/{org_id}/config/email_sender_name",
+    summary="Update organization email sender name",
+    description=(
+        "Update the display name shown on transactional email sent for this "
+        "organization. Only the NAME changes: the sending address stays the "
+        "platform's verified system address so SPF/DKIM keep aligning. Leave "
+        "empty to fall back to the platform default. Admin only."
+    ),
+    responses={
+        200: {"description": "Email sender name updated."},
+        400: {"description": "Sender name is too long or has no usable characters"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_email_sender_name_config(
+    request: Request,
+    org_id: int,
+    email_sender_name: str = "",
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Update organization email sender name configuration
+    """
+    return await update_org_email_sender_name_config(
+        request, email_sender_name, org_id, current_user, db_session
     )
 
 
@@ -878,6 +1097,146 @@ async def api_update_org_menu_config(
     return await update_org_menu_config(
         request, menu_config, org_id, current_user, db_session
     )
+
+
+@router.put(
+    "/{org_id}/config/course-end",
+    summary="Update course completion screen config",
+    description="Customize the message and the extra button shown to learners on the course completion screen.",
+    responses={
+        200: {"description": "Course end configuration updated."},
+        400: {"description": "Invalid configuration, such as a button link that is neither an internal path nor an http(s) URL"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_course_end_config(
+    request: Request,
+    org_id: int,
+    course_end_config: dict,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Update organization course completion screen configuration (admin-only)
+    """
+    return await update_org_course_end_config(
+        request, course_end_config, org_id, current_user, db_session
+    )
+
+
+@router.put(
+    "/{org_id}/config/signup-fields",
+    summary="Update custom signup fields",
+    description=(
+        "Define the extra fields collected on the organization's signup form. "
+        "Answers are stored on each user's `extra_metadata`, keyed by field key. "
+        "These definitions are rendered on the public signup page, so labels and "
+        "options are publicly visible."
+    ),
+    responses={
+        200: {"description": "Signup fields configuration updated."},
+        400: {"description": "Field keys are missing or not unique"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_signup_fields_config(
+    request: Request,
+    org_id: int,
+    signup_fields_config: dict,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Update organization custom signup fields (admin-only)
+    """
+    return await update_org_signup_fields_config(
+        request, signup_fields_config, org_id, current_user, db_session
+    )
+
+
+@router.get(
+    "/{org_id}/signup-fields/pending",
+    summary="List unanswered required signup fields",
+    description=(
+        "Required custom signup fields the authenticated user has not answered "
+        "yet. Google sign-in skips the signup form, so those users are asked to "
+        "complete their profile afterwards. Returns an empty list when there is "
+        "nothing outstanding, and for a caller who is not a member of the "
+        "organization (nothing to complete there)."
+    ),
+    responses={
+        200: {"description": "Required fields still awaiting an answer."},
+        401: {"description": "Not authenticated"},
+    },
+)
+async def api_get_pending_signup_fields(
+    org_id: int,
+    current_user: PublicUser = Depends(get_authenticated_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    from sqlmodel import select
+
+    from src.db.users import User
+    from src.security.org_auth import is_org_member
+    from src.services.orgs.signup_fields import (
+        get_org_signup_fields,
+        missing_required_fields,
+    )
+
+    # The web app asks for every signed-in visitor of the org's pages; a
+    # non-member simply has nothing to complete (and learns nothing about
+    # the org's fields).
+    if not await is_org_member(current_user.id, org_id, db_session):
+        return {"fields": []}
+
+    fields = await get_org_signup_fields(org_id, db_session)
+    if not fields:
+        return {"fields": []}
+
+    user = (
+        await db_session.execute(select(User).where(User.id == current_user.id))
+    ).scalars().first()
+    missing = missing_required_fields(fields, user.extra_metadata if user else None)
+    return {"fields": [f.model_dump() for f in missing]}
+
+
+@router.post(
+    "/{org_id}/signup-fields/complete",
+    summary="Submit answers to the org's signup fields",
+    description=(
+        "Store the authenticated user's answers to the organization's custom "
+        "signup fields. Answers are validated against the declared fields and "
+        "merged with anything already stored."
+    ),
+    responses={
+        200: {"description": "Answers stored."},
+        400: {"description": "A required field is missing or a value is invalid"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not a member of this organization"},
+    },
+)
+async def api_complete_signup_fields(
+    org_id: int,
+    custom_fields: dict,
+    current_user: PublicUser = Depends(get_authenticated_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    from src.security.org_auth import is_org_member
+    from src.services.orgs.signup_fields import complete_signup_fields_for_user
+
+    if not await is_org_member(current_user.id, org_id, db_session):
+        raise HTTPException(
+            status_code=403, detail="You must be a member of this organization"
+        )
+
+    stored = await complete_signup_fields_for_user(
+        org_id, current_user.id, custom_fields, db_session
+    )
+    return {"detail": "Signup fields saved", "extra_metadata": stored}
 
 
 @router.put(
@@ -1221,6 +1580,36 @@ async def api_update_org_favicon(
 
 
 @router.put(
+    "/{org_id}/square_logo",
+    summary="Update organization square logo",
+    description="Upload the square variant of the organization logo, used wherever the brand is shown in a square box (sign-in panel, organization switcher, dashboard sidebar).",
+    responses={
+        200: {"description": "Square logo updated."},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not an organization administrator"},
+        404: {"description": "Organization not found"},
+    },
+)
+async def api_update_org_square_logo(
+    request: Request,
+    org_id: int,
+    square_logo_file: UploadFile,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Update org square logo
+    """
+    return await update_org_square_logo(
+        request=request,
+        square_logo_file=square_logo_file,
+        org_id=org_id,
+        current_user=current_user,
+        db_session=db_session,
+    )
+
+
+@router.put(
     "/{org_id}/thumbnail",
     summary="Update organization thumbnail",
     description="Upload a new thumbnail image for the organization.",
@@ -1380,10 +1769,15 @@ async def api_delete_org(
 
 @router.put(
     "/{org_id}/landing",
-    summary="Update organization landing page",
-    description="Update the organization's landing page content object.",
+    summary="Update organization landing page (classic format)",
+    description=(
+        "Kept for older clients. A classic landing object (`enabled`, `sections`, `settings`) is converted "
+        "into a page builder document and published as the home page; the response includes that page. "
+        "New integrations use the `/landing` routes or the landing tools."
+    ),
+    deprecated=True,
     responses={
-        200: {"description": "Landing page updated."},
+        200: {"description": "Converted and published; returns the home page."},
         401: {"description": "Not authenticated"},
         403: {"description": "Caller is not an organization administrator"},
         404: {"description": "Organization not found"},
@@ -1467,6 +1861,38 @@ async def api_get_org_usage(
     )
     from src.services.orgs.usage import get_org_usage_and_limits
     return await get_org_usage_and_limits(request, org_id, current_user, db_session)
+
+
+@router.get(
+    "/{org_id}/active-users",
+    summary="Get organization active-user count and overage",
+    description=(
+        "Return the number of active users (members seen on >=2 distinct days "
+        "in the month), the included member limit, and the billable overage "
+        "for a calendar month (defaults to the current UTC month)."
+    ),
+    responses={
+        200: {"description": "Active-user count, limit, and overage for the month."},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Caller is not a member of the organization"},
+    },
+)
+async def api_get_org_active_users(
+    request: Request,
+    org_id: int,
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db_session),
+):
+    # Same tenant guard as /{org_id}/usage: active-user data is org-scoped.
+    from src.security.auth import resolve_acting_user_id
+    from src.security.org_auth import require_org_membership
+    await require_org_membership(
+        resolve_acting_user_id(current_user), org_id, db_session
+    )
+    from src.security.features_utils.active_users import get_active_user_summary
+    return await get_active_user_summary(org_id, db_session, year=year, month=month)
 
 
 # Include the feature config sub-router (admin-only endpoints)

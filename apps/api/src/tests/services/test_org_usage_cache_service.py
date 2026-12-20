@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from src.db.organization_config import OrganizationConfig
 from src.services.orgs import cache as org_cache
+from src.services.orgs.cache import _INSTANCE_INFO_KEY
 from src.services.orgs import uploads as org_uploads
 from src.services.orgs import usage as org_usage
 
@@ -46,14 +47,14 @@ class TestOrgCacheHelpers:
             org_cache.set_cached_instance_info({"instance": "cached"})
 
         redis_client.get.assert_any_call("org_cache:slug:cached-org")
-        redis_client.get.assert_any_call("org_cache:instance_info")
+        redis_client.get.assert_any_call(_INSTANCE_INFO_KEY)
         redis_client.setex.assert_any_call(
             "org_cache:slug:cached-org",
             org_cache.CACHE_TTL_ORG_SLUG,
             '{"slug": "cached-org"}',
         )
         redis_client.setex.assert_any_call(
-            "org_cache:instance_info",
+            _INSTANCE_INFO_KEY,
             org_cache.CACHE_TTL_INSTANCE_INFO,
             '{"instance": "cached"}',
         )
@@ -231,9 +232,6 @@ class TestOrgUsageHelpers:
             "src.services.orgs.usage.get_plan_limit",
             side_effect=[4, 2],
         ) as get_plan_limit, patch(
-            "src.services.orgs.usage.get_purchased_member_seats",
-            return_value=5,
-        ) as purchased, patch(
             "src.security.features_utils.resolve.resolve_feature",
             side_effect=[
                 {"enabled": True, "limit": 0},
@@ -257,7 +255,7 @@ class TestOrgUsageHelpers:
         assert result["features"]["courses"]["limit_reached"] is False
         assert result["features"]["members"]["limit"] == 6
         assert result["features"]["members"]["plan_limit"] == 4
-        assert result["features"]["members"]["purchased"] == 5
+        assert result["features"]["members"]["purchased"] == 0
         assert result["features"]["members"]["remaining"] == 5
         assert result["features"]["members"]["limit_reached"] is False
         assert result["features"]["admin_seats"]["limit"] == 2
@@ -267,7 +265,6 @@ class TestOrgUsageHelpers:
         resolve_feature.assert_any_call("members", {"config_version": "2.0", "plan": "pro", "admin_toggles": {}}, org.id)
         get_plan_limit.assert_any_call("pro", "members")
         get_plan_limit.assert_any_call("pro", "admin_seats")
-        purchased.assert_called_once_with(org.id)
         set_cached.assert_called_once_with(org.id, result)
 
     @pytest.mark.asyncio
@@ -307,8 +304,6 @@ class TestOrgUsageHelpers:
         ), patch(
             "src.services.orgs.usage.get_plan_limit",
         ) as get_plan_limit, patch(
-            "src.services.orgs.usage.get_purchased_member_seats",
-        ) as purchased, patch(
             "src.security.features_utils.resolve.resolve_feature",
             side_effect=[
                 {"enabled": True, "limit": 3},
@@ -332,7 +327,6 @@ class TestOrgUsageHelpers:
         assert result["features"]["members"]["purchased"] == 0
         assert result["features"]["admin_seats"]["limit"] == "unlimited"
         get_plan_limit.assert_not_called()
-        purchased.assert_not_called()
 
 
 class TestOrgUploadWrappers:
@@ -408,6 +402,16 @@ class TestOrgUploadWrappers:
                     "type_of_dir": "orgs",
                     "allowed_types": ["image"],
                     "filename_prefix": "favicon",
+                },
+            ),
+            (
+                org_uploads.upload_org_square_logo,
+                "square.png",
+                {
+                    "directory": "square_logos",
+                    "type_of_dir": "orgs",
+                    "allowed_types": ["image"],
+                    "filename_prefix": "square_logo",
                 },
             ),
         ],

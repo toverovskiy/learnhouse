@@ -1,4 +1,4 @@
-import { ReactNodeViewRenderer } from "@tiptap/react";
+import { lhNodeView } from '@components/Objects/Editor/core/nodeView'
 import { mergeAttributes, Node } from "@tiptap/core";
 import dynamic from "next/dynamic";
 
@@ -29,6 +29,10 @@ export default Node.create({
       size: {
         default: 'medium',
       },
+      // Card style preset (flipcardStyles.ts): 'solid' is the original look.
+      style: {
+        default: 'solid',
+      },
     };
   },
 
@@ -45,6 +49,6 @@ export default Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(FlipcardExtension as any);
+    return lhNodeView(FlipcardExtension as any);
   },
 });

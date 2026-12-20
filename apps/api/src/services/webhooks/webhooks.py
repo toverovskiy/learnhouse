@@ -6,7 +6,7 @@ import ipaddress
 import secrets
 import socket
 from datetime import datetime
-from typing import List
+from typing import Callable, List, Optional
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -27,9 +27,14 @@ from src.db.webhooks import (
 from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.auth import resolve_acting_user_id
 from src.security.rbac.rbac import authorization_verify_if_user_is_anon
-from src.security.org_auth import require_org_admin
+from src.security.org_auth import require_org_admin, require_org_role_permission
 from src.services.webhooks.crypto import encrypt_secret
 from src.services.webhooks.events import WEBHOOK_EVENTS
+from src.services.webhooks.dispatch import invalidate_active_endpoint_cache
+from src.services.utils.ssrf_guard import _is_ip_blocked
+
+# Each endpoint multiplies outbound deliveries per event
+MAX_WEBHOOK_ENDPOINTS_PER_ORG = 20
 
 
 def _generate_signing_secret() -> str:
@@ -63,8 +68,8 @@ def _validate_webhook_url(url: str) -> None:
         )
 
     for _, _, _, _, sockaddr in resolved:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        # Same address policy the dispatcher enforces at delivery time.
+        if _is_ip_blocked(ipaddress.ip_address(sockaddr[0])):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Webhook URL must not point to a private or internal address.",
@@ -101,6 +106,24 @@ def _to_read(endpoint: WebhookEndpoint) -> WebhookEndpointRead:
     )
 
 
+async def enforce_webhook_endpoint_cap(db_session: AsyncSession, org_id: int) -> None:
+    """Raise 400 once the org holds MAX_WEBHOOK_ENDPOINTS_PER_ORG endpoints,
+    whatever created them (dashboard or Zapier)."""
+    from sqlalchemy import func
+
+    existing = (await db_session.execute(
+        select(func.count()).select_from(WebhookEndpoint).where(WebhookEndpoint.org_id == org_id)
+    )).scalar() or 0
+    if existing >= MAX_WEBHOOK_ENDPOINTS_PER_ORG:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"An organization can have at most {MAX_WEBHOOK_ENDPOINTS_PER_ORG} "
+                "webhook endpoints. Delete one before adding another."
+            ),
+        )
+
+
 # ---------------------------------------------------------------------------
 # CRUD
 # ---------------------------------------------------------------------------
@@ -112,7 +135,10 @@ async def create_webhook_endpoint(
     org_id: int,
     webhook_object: WebhookEndpointCreate,
     current_user: PublicUser | AnonymousUser | APITokenUser,
+    throttle: Optional[Callable[[], None]] = None,
 ) -> WebhookEndpointCreatedResponse:
+    """``throttle`` (the per-org rate limit) runs only once the caller is
+    authorized, so nobody outside the org can spend its budget."""
     acting_user_id = resolve_acting_user_id(current_user)
     await authorization_verify_if_user_is_anon(acting_user_id)
 
@@ -120,9 +146,28 @@ async def create_webhook_endpoint(
     if not (await db_session.execute(statement)).scalars().first():
         raise HTTPException(status_code=404, detail="Organization not found")
 
-    await require_org_admin(acting_user_id, org_id, db_session)
+    # Where org events (member emails included) are sent, and with which
+    # signing secret, takes organizations.update, not maintainer status.
+    await require_org_role_permission(
+        acting_user_id, org_id, db_session, "organizations", "action_update"
+    )
+
+    # Every visitor to the shared demo is an admin of it, so an endpoint
+    # registered there is a live feed of whatever happens next, including the
+    # signup and enrolment events carrying the next visitor's real email
+    # address, delivered to a server the previous visitor controls. The refresh
+    # removes the endpoint as drift, but only after ten minutes of delivery.
+    from src.services.demo.guards import require_not_demo_org
+
+    await require_not_demo_org(org_id, db_session)
+
+    if throttle is not None:
+        throttle()
+
     _validate_events(webhook_object.events)
     _validate_webhook_url(webhook_object.url)
+
+    await enforce_webhook_endpoint_cap(db_session, org_id)
 
     plaintext_secret = _generate_signing_secret()
     now = str(datetime.now())
@@ -143,6 +188,7 @@ async def create_webhook_endpoint(
     db_session.add(endpoint)
     await db_session.commit()
     await db_session.refresh(endpoint)
+    invalidate_active_endpoint_cache(org_id)
 
     return WebhookEndpointCreatedResponse(
         webhook_uuid=endpoint.webhook_uuid,
@@ -196,7 +242,11 @@ async def update_webhook_endpoint(
 ) -> WebhookEndpointRead:
     acting_user_id = resolve_acting_user_id(current_user)
     await authorization_verify_if_user_is_anon(acting_user_id)
-    await require_org_admin(acting_user_id, org_id, db_session)
+    # Where org events (member emails included) are sent, and with which
+    # signing secret, takes organizations.update, not maintainer status.
+    await require_org_role_permission(
+        acting_user_id, org_id, db_session, "organizations", "action_update"
+    )
 
     endpoint = await _get_endpoint_or_404(db_session, org_id, webhook_uuid)
 
@@ -227,6 +277,7 @@ async def update_webhook_endpoint(
     db_session.add(endpoint)
     await db_session.commit()
     await db_session.refresh(endpoint)
+    invalidate_active_endpoint_cache(org_id)
 
     return _to_read(endpoint)
 
@@ -245,6 +296,7 @@ async def delete_webhook_endpoint(
     endpoint = await _get_endpoint_or_404(db_session, org_id, webhook_uuid)
     await db_session.delete(endpoint)
     await db_session.commit()
+    invalidate_active_endpoint_cache(org_id)
 
     return {"detail": "Webhook endpoint deleted successfully"}
 
@@ -258,7 +310,11 @@ async def regenerate_webhook_secret(
 ) -> WebhookEndpointCreatedResponse:
     acting_user_id = resolve_acting_user_id(current_user)
     await authorization_verify_if_user_is_anon(acting_user_id)
-    await require_org_admin(acting_user_id, org_id, db_session)
+    # Where org events (member emails included) are sent, and with which
+    # signing secret, takes organizations.update, not maintainer status.
+    await require_org_role_permission(
+        acting_user_id, org_id, db_session, "organizations", "action_update"
+    )
 
     endpoint = await _get_endpoint_or_404(db_session, org_id, webhook_uuid)
 
@@ -313,11 +369,16 @@ async def send_test_event(
     org_id: int,
     webhook_uuid: str,
     current_user: PublicUser | AnonymousUser | APITokenUser,
+    throttle: Optional[Callable[[], None]] = None,
 ) -> dict:
-    """Send a test 'ping' event to verify the webhook endpoint."""
+    """Send a test 'ping' event to verify the webhook endpoint.
+
+    ``throttle`` runs after the authorization check, as on create."""
     acting_user_id = resolve_acting_user_id(current_user)
     await authorization_verify_if_user_is_anon(acting_user_id)
     await require_org_admin(acting_user_id, org_id, db_session)
+    if throttle is not None:
+        throttle()
 
     endpoint = await _get_endpoint_or_404(db_session, org_id, webhook_uuid)
 

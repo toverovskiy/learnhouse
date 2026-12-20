@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,7 +13,7 @@ import src.core.events.events as events
 import src.core.events.logs as logs
 
 
-class _FakeResult:
+class _FakeScalars:
     def __init__(self, row):
         self._row = row
 
@@ -19,100 +21,84 @@ class _FakeResult:
         return self._row
 
 
-class _FakeSession:
-    def __init__(self, engine, row=None, error=None):
-        self.engine = engine
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def scalars(self):
+        return _FakeScalars(self._row)
+
+
+class _FakeAsyncSession:
+    """Stands in for a session from the application-wide session factory."""
+
+    def __init__(self, row, opened, error=None):
         self.row = row
         self.error = error
-        self.closed = False
+        self._opened = opened
 
-    def exec(self, statement):
+    async def execute(self, statement):
         if self.error is not None:
             raise self.error
         return _FakeResult(self.row)
 
-    def close(self):
-        self.closed = True
-
-    def __enter__(self):
+    async def __aenter__(self):
+        self._opened.append(self)
         return self
 
-    def __exit__(self, exc_type, exc, tb):
-        self.close()
+    async def __aexit__(self, exc_type, exc, tb):
         return False
 
 
+def _patch_session_factory(monkeypatch, row, error=None):
+    opened = []
+    monkeypatch.setattr(
+        autoinstall,
+        "_async_session_factory",
+        lambda: _FakeAsyncSession(row, opened, error),
+    )
+    return opened
+
+
 async def test_auto_install_triggers_install_when_no_orgs_exist(monkeypatch):
-    created_engines = []
-    created_tables = []
     installs = []
     refreshes = []
-
-    config = SimpleNamespace(database_config=SimpleNamespace(sql_connection_string="sqlite:///test.db"))
 
     async def fake_install_async(short=False):
         installs.append(short)
 
-    monkeypatch.setattr(autoinstall, "get_learnhouse_config", lambda: config)
-    monkeypatch.setattr(autoinstall, "create_engine", lambda *args, **kwargs: created_engines.append((args, kwargs)) or SimpleNamespace(dispose=lambda: None))
-    monkeypatch.setattr(autoinstall.SQLModel.metadata, "create_all", lambda engine: created_tables.append(engine))
-    monkeypatch.setattr(autoinstall, "Session", lambda engine: _FakeSession(engine, row=None))
+    _patch_session_factory(monkeypatch, None)
     monkeypatch.setattr(autoinstall, "_install_async", fake_install_async)
     monkeypatch.setattr(autoinstall, "install_default_elements", lambda db: refreshes.append(db))
 
     await autoinstall.auto_install()
 
-    assert created_engines
-    assert created_tables
     assert installs == [True]
     # Fresh bootstrap path returns before the refresh helper runs.
     assert refreshes == []
 
 
 async def test_auto_install_refreshes_default_roles_when_any_org_exists(monkeypatch):
-    import contextlib
-    created_tables = []
     installs = []
     refreshes = []
-
-    config = SimpleNamespace(database_config=SimpleNamespace(sql_connection_string="sqlite:///test.db"))
-
-    fake_session = SimpleNamespace()
-
-    @contextlib.asynccontextmanager
-    async def fake_async_session_factory():
-        yield fake_session
-
-    class _FakeAsyncSessionmaker:
-        def __call__(self):
-            return fake_async_session_factory()
-
-    class _FakeAsyncEngine:
-        async def dispose(self):
-            pass
 
     async def fake_install_async(short=False):
         installs.append(short)
 
-    monkeypatch.setattr(autoinstall, "get_learnhouse_config", lambda: config)
-    monkeypatch.setattr(autoinstall, "create_engine", lambda *args, **kwargs: SimpleNamespace(dispose=lambda: None))
-    monkeypatch.setattr(autoinstall, "create_async_engine", lambda *args, **kwargs: _FakeAsyncEngine())
-    monkeypatch.setattr(autoinstall, "async_sessionmaker", lambda *args, **kwargs: _FakeAsyncSessionmaker())
-    monkeypatch.setattr(autoinstall.SQLModel.metadata, "create_all", lambda engine: created_tables.append(engine))
-    monkeypatch.setattr(autoinstall, "Session", lambda engine: _FakeSession(engine, row=object()))
-    monkeypatch.setattr(autoinstall, "_install_async", fake_install_async)
-
     async def fake_install_default_elements(db):
         refreshes.append(db)
 
+    opened = _patch_session_factory(monkeypatch, object())
+    monkeypatch.setattr(autoinstall, "_install_async", fake_install_async)
     monkeypatch.setattr(autoinstall, "install_default_elements", fake_install_default_elements)
 
     await autoinstall.auto_install()
 
-    assert created_tables
     assert installs == []
     # Existing install: role refresh always runs so new permission keys land.
     assert len(refreshes) == 1
+    # Both steps borrow the application engine; no private pool is opened here.
+    assert len(opened) == 2
 
 
 @pytest.mark.asyncio
@@ -149,23 +135,78 @@ async def test_create_logs_dir_creates_missing_directory(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_init_logging_configures_logging(monkeypatch):
-    calls = []
+def test_init_logging_attaches_a_stdout_handler():
+    """Until this runs the root logger has no handler, so Python's fallback
+    drops everything below WARNING and every logger.info in the codebase is
+    invisible in production."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        root.handlers = []
+        logs.init_logging()
 
-    async def create_logs_dir():
-        calls.append("create")
+        ours = [h for h in root.handlers if getattr(h, "_learnhouse", False)]
+        assert len(ours) == 1
+        assert isinstance(ours[0], logging.StreamHandler)
+        assert root.level == logging.INFO
+    finally:
+        root.handlers = before
 
-    monkeypatch.setattr(logs, "create_logs_dir", create_logs_dir)
-    monkeypatch.setattr(logs.logging, "FileHandler", lambda *args, **kwargs: object())
-    monkeypatch.setattr(logs.logging, "StreamHandler", lambda *args, **kwargs: object())
-    monkeypatch.setattr(logs.logging, "basicConfig", lambda **kwargs: calls.append(kwargs))
-    monkeypatch.setattr(logs.logging, "info", lambda message: calls.append(message))
 
-    await logs.init_logging()
+def test_init_logging_keeps_request_urls_out_of_the_log():
+    """httpx logs each request URL at INFO; webhook tokens and OAuth access
+    tokens travel in those URLs, so it only logs warnings."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        root.handlers = []
+        logging.getLogger("httpx").setLevel(logging.NOTSET)
+        logs.init_logging()
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+        assert logging.getLogger("httpcore").level == logging.WARNING
+    finally:
+        root.handlers = before
 
-    assert calls[0] == "create"
-    assert calls[1]["level"] == logging.INFO
-    assert calls[-1] == "Logging initiated"
+
+def test_init_logging_is_idempotent():
+    """Startup can run more than once in a process; a second call must not
+    double every log line."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        root.handlers = []
+        logs.init_logging()
+        logs.init_logging()
+        assert len([h for h in root.handlers if getattr(h, "_learnhouse", False)]) == 1
+    finally:
+        root.handlers = before
+
+
+def test_init_logging_honours_an_explicit_level(monkeypatch):
+    monkeypatch.setenv("LEARNHOUSE_LOG_LEVEL", "WARNING")
+    root = logging.getLogger()
+    before, before_level = list(root.handlers), root.level
+    try:
+        root.handlers = []
+        logs.init_logging()
+        assert root.level == logging.WARNING
+    finally:
+        root.handlers, root.level = before, before_level
+
+
+def test_init_logging_leaves_uvicorn_handlers_alone():
+    """basicConfig(force=True) would tear these down and take the access log
+    with it."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    sentinel = logging.NullHandler()
+    try:
+        root.handlers = [sentinel]
+        logs.init_logging()
+        assert sentinel in root.handlers
+    finally:
+        root.handlers = before
 
 
 def test_is_ee_available(monkeypatch):
@@ -173,10 +214,16 @@ def test_is_ee_available(monkeypatch):
     assert ee_hooks.is_ee_available() is False
 
     monkeypatch.delenv("LEARNHOUSE_DISABLE_EE", raising=False)
-    monkeypatch.setattr(ee_hooks.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(ee_hooks.os.path, "isdir", lambda path: True)
+    monkeypatch.setattr(ee_hooks.os.path, "isfile", lambda path: True)
     assert ee_hooks.is_ee_available() is True
 
-    monkeypatch.setattr(ee_hooks.os.path, "exists", lambda path: False)
+    # A directory named "ee" with no hooks.py imports nothing, so it does not
+    # count as EE being available.
+    monkeypatch.setattr(ee_hooks.os.path, "isfile", lambda path: False)
+    assert ee_hooks.is_ee_available() is False
+
+    monkeypatch.setattr(ee_hooks.os.path, "isdir", lambda path: False)
     assert ee_hooks.is_ee_available() is False
 
 
@@ -359,6 +406,54 @@ async def test_startup_and_shutdown_app(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_startup_runs_and_shutdown_closes_the_mcp_session_manager(monkeypatch):
+    calls = []
+
+    class _Manager:
+        def __init__(self, name="mcp"):
+            self.name = name
+
+        @asynccontextmanager
+        async def run(self):
+            calls.append(f"{self.name}-start")
+            yield
+            calls.append(f"{self.name}-stop")
+
+    app = SimpleNamespace(state=SimpleNamespace(
+        mcp_session_manager=_Manager(), platform_mcp_session_manager=_Manager("platform")))
+    monkeypatch.setattr(events, "get_learnhouse_config", lambda: SimpleNamespace(name="cfg"))
+    for name in ("connect_to_db", "close_database"):
+        monkeypatch.setattr(events, name, AsyncMock())
+    for name in ("create_logs_dir", "check_content_directory", "auto_install", "_reconcile_packs"):
+        monkeypatch.setattr(events, name, AsyncMock())
+    monkeypatch.setattr(events, "run_ee_startup", lambda app_: None)
+    monkeypatch.setattr(
+        "src.services.courses.migration.migration_service.cleanup_old_temp_migrations", lambda: None
+    )
+    monkeypatch.setattr("src.services.webhooks.dispatch.close_webhook_client", AsyncMock())
+
+    class _Task:
+        def cancel(self):
+            pass
+
+        def __await__(self):
+            raise asyncio.CancelledError
+            yield  # pragma: no cover - unreachable, makes this a generator
+
+    def create_task(coro):
+        coro.close()
+        return _Task()
+
+    monkeypatch.setattr(events.asyncio, "create_task", create_task)
+
+    await events.startup_app(app)()
+    assert calls == ["mcp-start", "platform-start"] and events._mcp_lifespan_stack is not None
+    await events.shutdown_app(app)()
+    assert calls == ["mcp-start", "platform-start", "platform-stop", "mcp-stop"]
+    assert events._mcp_lifespan_stack is None
+
+
+@pytest.mark.asyncio
 async def test_reconcile_packs_success_and_failure(monkeypatch, caplog):
     import contextlib
     reconciled = []
@@ -422,3 +517,16 @@ async def test_periodic_migration_cleanup_logs_and_exits(monkeypatch, caplog):
             await events._periodic_migration_cleanup()
 
     assert "Periodic migration cleanup failed" in caplog.text
+
+
+async def test_paid_locked_activity_ids_many_uses_the_bulk_hook_when_there(monkeypatch):
+    monkeypatch.setattr(ee_hooks, "get_ee_hooks", lambda: None)
+    assert await ee_hooks.get_ee_paid_locked_activity_ids_many(None, [1, 2], None, None) is None
+
+    monkeypatch.setattr(ee_hooks, "get_ee_hooks", lambda: SimpleNamespace())
+    assert await ee_hooks.get_ee_paid_locked_activity_ids_many(None, [1, 2], None, None) is None
+
+    bulk = AsyncMock(return_value={1: {5}, 2: set()})
+    monkeypatch.setattr(ee_hooks, "get_ee_hooks", lambda: SimpleNamespace(paid_locked_activity_ids_many=bulk))
+    assert await ee_hooks.get_ee_paid_locked_activity_ids_many("req", [1, 2], "user", "db") == {1: {5}, 2: set()}
+    bulk.assert_awaited_once_with("req", [1, 2], "user", "db")

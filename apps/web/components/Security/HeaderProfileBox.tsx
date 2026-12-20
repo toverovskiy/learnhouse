@@ -4,11 +4,11 @@ import React, { useMemo } from 'react'
 import Link from 'next/link'
 import { Crown, Shield, User, Users, SignOut, CaretDown, Globe, Check, ShoppingBag, House, Buildings, Plus, CreditCard } from '@phosphor-icons/react'
 import UserAvatar from '@components/Objects/UserAvatar'
-import useAdminStatus from '@components/Hooks/useAdminStatus'
+import useAdminStatus, { seesPlatformHubFromSession } from '@components/Hooks/useAdminStatus'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { getUriWithOrg, getMainDomainUri, isMultiOrgModeEnabled } from '@services/config/config'
-import { getOrgLogoMediaDirectory } from '@services/media/media'
+import OrgSquareLogo from '@components/Objects/Org/OrgSquareLogo'
 import Tooltip from '@components/Objects/StyledElements/Tooltip/Tooltip'
 import {
   DropdownMenu,
@@ -26,7 +26,11 @@ import { signOut } from '@components/Contexts/AuthContext'
 import { useTranslation } from 'react-i18next'
 import { changeLanguage } from '@/lib/i18n'
 import { AVAILABLE_LANGUAGES } from '@/lib/languages'
+import { ThemeIconButton, ThemeMenuSub } from '@components/Objects/Theme/ThemeSwitch'
 import LanguageSwitcher from '@components/Utils/LanguageSwitcher'
+import AffiliateMenuItem from '@ee/components/Payments/Affiliates/AffiliateMenuItem'
+import CompanyMenuItems from '@ee/components/Companies/CompanyMenuItems'
+import GroupMenuItems from '@components/Pages/Groups/GroupMenuItems'
 import { useLHAnalytics, AnalyticsEvent } from '@services/analytics'
 import { getMenuColorClasses } from '@services/utils/ts/colorUtils'
 
@@ -45,13 +49,13 @@ interface CustomRoleInfo {
 
 export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string }) => {
   const session = useLHSession() as any
-  const { userRoles, rights } = useAdminStatus()
+  const { userRoles, rights, canManageOrg } = useAdminStatus()
   const org = useOrg() as any
   const { t, i18n } = useTranslation()
   const { track } = useLHAnalytics()
   const colors = getMenuColorClasses(primaryColor)
 
-  // The user's organizations (deduped) from the session roles — used by the
+  // The user's organizations (deduped) from the session roles, used by the
   // "My Organizations" submenu. Only relevant in multi-org (SaaS) mode, where
   // the apex hub (/home, /new, /billing) exists.
   const multiOrg = isMultiOrgModeEnabled()
@@ -65,6 +69,13 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
     }
     return orgs
   }, [session?.data?.roles])
+  // Platform entries (hub, workspace switcher, billing, create) only make sense
+  // to people who run an organization. A member who signed up to this school
+  // sees the school, not LearnHouse; one who belongs to several schools still
+  // gets the switcher.
+  const managesAnyOrg = seesPlatformHubFromSession(session)
+  // Any second organization, the demo included, is somewhere to switch back from.
+  const showOrgSwitcher = managesAnyOrg || myOrgs.length > 1
 
 
   const userRoleInfo = useMemo((): RoleInfo | null => {
@@ -168,6 +179,9 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
         <div className="flex items-stretch grow items-center">
           <ul className="flex space-x-0.5 sm:space-x-1 items-center">
             <li>
+              <ThemeIconButton className={`h-9 w-9 ${colors.iconBtn}`} />
+            </li>
+            <li>
               <LanguageSwitcher primaryColor={primaryColor} />
             </li>
             <li>
@@ -175,7 +189,7 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
                 className={`px-3 py-2 rounded-lg transition-colors text-sm font-bold ${colors.hoverBg} ${colors.text}`}
                 href={getUriWithOrg(org?.slug, '/login')} >{t('auth.login')}</Link>
             </li>
-            <li className={`rounded-lg shadow-sm transition-colors px-4 py-2 text-xs sm:text-sm font-bold ml-1 sm:ml-2 ${colors.signUpBtn}`}>
+            <li className={`rounded-lg shadow-sm transition-colors px-4 py-2 text-xs sm:text-sm font-bold ms-1 sm:ms-2 ${colors.signUpBtn}`}>
               <Link href={getUriWithOrg(org?.slug, '/signup')}>{t('auth.sign_up')}</Link>
             </li>
           </ul>
@@ -188,7 +202,9 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
               <DropdownMenuTrigger asChild>
                 <button className={`cursor-pointer flex items-center space-x-3 rounded-lg p-2 transition-colors ${colors.profileHover}`}>
                   <UserAvatar border="border-2" rounded="rounded-lg" width={30} shadow={primaryColor ? '' : undefined} />
-                  <div className="flex flex-col items-start space-y-0">
+                  {/* Name and email only where the header has room for them
+                      next to a full menu; the dropdown repeats both. */}
+                  <div className="hidden min-[1780px]:flex flex-col items-start space-y-0">
                     <div className="flex items-center space-x-2">
                       <p className={`text-sm font-semibold capitalize ${colors.profileName}`}>{session.data.user.username}</p>
                       {userRoleInfo && userRoleInfo.name !== 'USER' && (
@@ -220,7 +236,7 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
                     </div>
                     <p className={`text-xs ${colors.profileMuted}`}>{session.data.user.email}</p>
                   </div>
-                  <CaretDown aria-hidden="true" size={16} weight="fill" className={colors.profileMuted} />
+                  <CaretDown aria-hidden="true" size={16} weight="fill" className={`hidden min-[1780px]:block ${colors.profileMuted}`} />
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent className="w-56" align="end">
@@ -254,21 +270,28 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
                     <span>{t('account.purchases')}</span>
                   </Link>
                 </DropdownMenuItem>
-                {multiOrg && (
+                <AffiliateMenuItem orgId={org?.id} orgslug={org?.slug} token={session?.data?.tokens?.access_token} />
+                <CompanyMenuItems orgId={org?.id} orgslug={org?.slug} token={session?.data?.tokens?.access_token} />
+                <GroupMenuItems />
+                {multiOrg && showOrgSwitcher && (
                   <>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem asChild>
-                      <Link href={getMainDomainUri('/home')} className="flex items-center space-x-2">
-                        <House size={16} weight="fill" />
-                        <span>{t('common.home', { defaultValue: 'Home' })}</span>
-                      </Link>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem asChild>
-                      <Link href={getMainDomainUri(`/billing?org=${org?.slug ?? ''}`)} className="flex items-center space-x-2">
-                        <CreditCard size={16} weight="fill" />
-                        <span>{t('common.billing', { defaultValue: 'Billing' })}</span>
-                      </Link>
-                    </DropdownMenuItem>
+                    {managesAnyOrg && (
+                      <DropdownMenuItem asChild>
+                        <Link href={getMainDomainUri('/home')} className="flex items-center space-x-2">
+                          <House size={16} weight="fill" />
+                          <span>{t('common.home', { defaultValue: 'Home' })}</span>
+                        </Link>
+                      </DropdownMenuItem>
+                    )}
+                    {canManageOrg && (
+                      <DropdownMenuItem asChild>
+                        <Link href={getMainDomainUri(`/billing?org=${org?.slug ?? ''}`)} className="flex items-center space-x-2">
+                          <CreditCard size={16} weight="fill" />
+                          <span>{t('common.billing', { defaultValue: 'Billing' })}</span>
+                        </Link>
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuSub>
                       <DropdownMenuSubTrigger className="flex items-center gap-2 space-x-2">
                         <Buildings size={16} weight="fill" />
@@ -279,29 +302,37 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
                           {myOrgs.map((o: any) => (
                             <DropdownMenuItem key={o.id} asChild>
                               <Link href={getUriWithOrg(o.slug, '/')} className="flex items-center space-x-2">
-                                {o.logo_image ? (
-                                  <img src={getOrgLogoMediaDirectory(o.org_uuid, o.logo_image)} alt="" className="w-5 h-5 rounded object-cover shrink-0 ring-1 ring-inset ring-black/5" />
-                                ) : (
-                                  <span className="w-5 h-5 rounded bg-gray-100 text-gray-600 text-[10px] font-bold flex items-center justify-center shrink-0">{(o.name || '?').charAt(0).toUpperCase()}</span>
-                                )}
+                                <span className="w-5 h-5 rounded bg-white overflow-hidden flex items-center justify-center shrink-0 ring-1 ring-inset ring-black/5">
+                                  <OrgSquareLogo
+                                    org={o}
+                                    alt=""
+                                    wideInsetClassName="p-px"
+                                    fallback={<span className="w-full h-full bg-gray-100 text-gray-600 text-[10px] font-bold flex items-center justify-center">{(o.name || '?').charAt(0).toUpperCase()}</span>}
+                                  />
+                                </span>
                                 <span className="truncate flex-1">{o.name}</span>
                                 {o.id === org?.id && <Check size={14} weight="bold" className="text-green-600 shrink-0" />}
                               </Link>
                             </DropdownMenuItem>
                           ))}
-                          {myOrgs.length > 0 && <DropdownMenuSeparator />}
-                          <DropdownMenuItem asChild>
-                            <Link href={getMainDomainUri('/new')} className="flex items-center space-x-2 font-semibold">
-                              <Plus size={16} weight="bold" />
-                              <span>{t('common.create_organization', { defaultValue: 'Create organization' })}</span>
-                            </Link>
-                          </DropdownMenuItem>
+                          {managesAnyOrg && (
+                            <>
+                              {myOrgs.length > 0 && <DropdownMenuSeparator />}
+                              <DropdownMenuItem asChild>
+                                <Link href={getMainDomainUri('/new')} className="flex items-center space-x-2 font-semibold">
+                                  <Plus size={16} weight="bold" />
+                                  <span>{t('common.create_organization', { defaultValue: 'Create organization' })}</span>
+                                </Link>
+                              </DropdownMenuItem>
+                            </>
+                          )}
                         </DropdownMenuSubContent>
                       </DropdownMenuPortal>
                     </DropdownMenuSub>
                   </>
                 )}
                 <DropdownMenuSeparator />
+                <ThemeMenuSub />
                 <DropdownMenuSub>
                   <DropdownMenuSubTrigger className="flex items-center gap-2 space-x-2">
                     <Globe size={14} weight="fill" />
@@ -330,8 +361,8 @@ export const HeaderProfileBox = ({ primaryColor = '' }: { primaryColor?: string 
                   }}
                   className="flex items-center space-x-2 text-red-600 focus:text-red-600"
                 >
-                  <SignOut size={16} weight="fill" />
-                  <span>Sign Out</span>
+                  <SignOut size={16} weight="fill" data-dir-flip />
+                  <span>{t('common.sign_out')}</span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

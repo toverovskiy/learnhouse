@@ -1,6 +1,7 @@
 import { getUriWithOrg, getAPIUrl } from '@services/config/config'
 import { dispatchAuthExpired } from '@/lib/auth/events'
 import { hasSessionMarker } from '@services/auth/sessionMarker'
+import { LICENSE_LOCKED_STATUS, dispatchLicenseLocked, isLicenseLockedBody } from '@/lib/license/lock'
 
 /**
  * Validates that a URL is a safe API URL by checking it starts with the configured API base URL.
@@ -101,6 +102,89 @@ export const RequestBodyFormWithAuthHeader = (
   return options
 }
 
+const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000
+
+/**
+ * POST a FormData payload with REAL upload progress.
+ *
+ * Uses XMLHttpRequest because fetch() cannot report request-body upload
+ * progress: large files otherwise sit on an indeterminate spinner for minutes.
+ * Resolves with the parsed JSON body and rejects with the backend `detail`
+ * message (or an HTTP-status message when the body isn't JSON, which is what
+ * an nginx 413 or a gateway 502 returns).
+ */
+export function uploadFormWithProgress<T = any>(
+  url: string,
+  formData: FormData,
+  access_token: string,
+  onProgress?: (_percent: number) => void,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {}
+): Promise<T> {
+  validateApiUrl(url)
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', url)
+    xhr.setRequestHeader('Authorization', `Bearer ${access_token}`)
+    xhr.withCredentials = true
+    xhr.timeout = options.timeoutMs ?? UPLOAD_TIMEOUT_MS
+    if (options.signal) {
+      if (options.signal.aborted) {
+        reject(new Error('Upload cancelled.'))
+        return
+      }
+      options.signal.addEventListener('abort', () => xhr.abort(), { once: true })
+    }
+
+    xhr.upload.onprogress = (e) => {
+      if (onProgress && e.lengthComputable) {
+        onProgress(Math.round((e.loaded / e.total) * 100))
+      }
+    }
+
+    xhr.onload = () => {
+      // Status first, body second: a successful upload with an empty body must
+      // not be reported as a failure, and a non-JSON error body must not hide
+      // the status code.
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText))
+        } catch {
+          resolve({} as T)
+        }
+        return
+      }
+      let detail: string | undefined
+      try {
+        const body = JSON.parse(xhr.responseText)
+        // XHR bypasses the fetch interceptor, so the license lock is caught here.
+        if (xhr.status === LICENSE_LOCKED_STATUS && isLicenseLockedBody(body)) dispatchLicenseLocked()
+        detail =
+          typeof body?.detail === 'string'
+            ? body.detail
+            : Array.isArray(body?.detail)
+              ? body.detail.map((e: any) => e.msg).join(', ')
+              : undefined
+      } catch {
+        /* non-JSON error body (nginx / gateway HTML) */
+      }
+      if (!detail && xhr.status === 413) detail = 'The file is too large to upload.'
+      reject(
+        Object.assign(new Error(detail || `Upload failed (HTTP ${xhr.status})`), {
+          status: xhr.status,
+        })
+      )
+    }
+
+    xhr.onerror = () =>
+      reject(new Error('Upload failed. Please check your connection and try again.'))
+    xhr.ontimeout = () =>
+      reject(new Error('Upload timed out. Please try again on a faster connection.'))
+    xhr.onabort = () => reject(new Error('Upload cancelled.'))
+
+    xhr.send(formData)
+  })
+}
+
 export const apiFetch = async (url: string, token?: string) => {
   // Create the request options
   let HeadersConfig = new Headers(
@@ -117,6 +201,43 @@ export const apiFetch = async (url: string, token?: string) => {
 
   const request = await fetch(url, options)
   return errorHandling(request)
+}
+
+/**
+ * The human message inside a FastAPI `detail`, which can be a string, a
+ * `{code, message}` object or a validation-error list. Passing the object on
+ * to a toast or an error banner crashes React ("Objects are not valid as a
+ * React child") and swaps a clear message for the error screen.
+ */
+export function detailMessage(detail: any, fallback: string): string {
+  if (typeof detail === 'string' && detail) return detail
+  if (detail && typeof detail.message === 'string' && detail.message) return detail.message
+  if (Array.isArray(detail) && typeof detail[0]?.msg === 'string') return detail[0].msg
+  return fallback
+}
+
+const TRANSIENT_STATUSES = new Set([502, 503, 504])
+
+/**
+ * fetch() for idempotent reads that rides out a backend restart. During a
+ * rollout the API answers 502/503 or refuses connections for a few seconds,
+ * and every page rendered in that window used to fail its org lookup and land
+ * on the error screen. Retries those, then hands back whatever came last.
+ */
+export async function fetchWithRetry(
+  url: string,
+  options: RequestInit,
+  { retries = 2, delayMs = 400 }: { retries?: number; delayMs?: number } = {}
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await fetch(url, options)
+      if (!TRANSIENT_STATUSES.has(res.status) || attempt >= retries) return res
+    } catch (e) {
+      if (attempt >= retries) throw e
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)))
+  }
 }
 
 export const errorHandling = async (res: any) => {
@@ -145,7 +266,7 @@ export const errorHandling = async (res: any) => {
     // redirected to login.
     if (typeof window !== 'undefined' && res.status === 401 && hasSessionMarker()) {
       dispatchAuthExpired({
-        callbackUrl: window.location.pathname.startsWith('/admin') ? '/admin/login' : '/login',
+        callbackUrl: window.location.pathname.startsWith('/backoffice') ? '/backoffice/login' : '/login',
         reason: 'api_401',
       })
     }
@@ -164,22 +285,37 @@ type CustomResponseTyping = {
 export const getResponseMetadata = async (
   fetch_result: any
 ): Promise<CustomResponseTyping> => {
-  const json = await fetch_result.json()
-  if (fetch_result.status === 200) {
-    return {
-      success: true,
-      data: json,
-      status: fetch_result.status,
-      HTTPmessage: fetch_result.statusText,
-    }
-  } else {
-    return {
-      success: false,
-      data: json,
-      status: fetch_result.status,
-      HTTPmessage: fetch_result.statusText,
-    }
+  // Not every response carries JSON: a 204, an empty body, or an HTML error
+  // page from a proxy all make .json() throw. That rejection used to surface as
+  // an unrelated crash in whatever component was awaiting the call.
+  let json: any = null
+  try {
+    json = await fetch_result.json()
+  } catch (_e) {
+    json = null
   }
+  const ok = fetch_result.ok ?? fetch_result.status === 200
+  return {
+    success: ok,
+    data: json,
+    status: fetch_result.status,
+    HTTPmessage: fetch_result.statusText,
+  }
+}
+
+/**
+ * Coerce an API result into an array before rendering it as a list.
+ *
+ * `getResponseMetadata` returns the parsed body under `data` whether the call
+ * succeeded or not, so an error response puts an object (`{detail: ...}`) where
+ * a list was expected. `res?.data ?? []` happily passes that object through and
+ * the component dies on `.map is not a function` / `.filter is not a function`
+ * and leaves a blank page for what is really just a failed request.
+ */
+export const asArray = <T = any>(value: any): T[] => {
+  if (Array.isArray(value)) return value as T[]
+  if (Array.isArray(value?.data)) return value.data as T[]
+  return []
 }
 
 export const revalidateTags = async (tags: string[], orgslug: string) => {

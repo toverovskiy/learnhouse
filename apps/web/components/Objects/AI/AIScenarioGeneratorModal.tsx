@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { ArrowElbowDownLeft, ArrowRight, CircleNotch, ClockCounterClockwise, GitBranch, MagicWand, Sparkle, Trash } from '@phosphor-icons/react'
+import { useTranslation } from 'react-i18next'
+import { ArrowElbowDownLeft, ArrowRight, ClockCounterClockwise, GitBranch, Trash } from '@phosphor-icons/react'
 import Modal from '@components/Objects/StyledElements/Modal/Modal'
+import { buttonClass } from '@components/Dashboard/Shared/DashKit/buttons'
+import { AIAccentLine, AIButton, AIMark, AIShimmer, AIThinking, aiSurface } from './AIBrand'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import {
@@ -50,6 +53,7 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
   onInsert,
   activityUuid,
 }) => {
+  const { t } = useTranslation()
   const org = useOrg() as any
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
@@ -93,7 +97,7 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
         access_token
       )
       const detail = res.data?.detail
-      const message = typeof detail === 'string' ? detail : 'Scenario generation failed. Please try again.'
+      const message = typeof detail === 'string' ? detail : t('ai.scenario_generator.generation_failed')
       if (!res.success || !res.data?.scenario) {
         setError(message)
         return
@@ -101,7 +105,7 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
       setBlock(res.data.scenario)
       setSessionUuid(res.data.session_uuid)
     } catch {
-      setError('Scenario generation failed. Please try again.')
+      setError(t('ai.scenario_generator.generation_failed'))
     } finally {
       setGenerating(false)
     }
@@ -136,22 +140,23 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
   }
 
   const nodeLabel = (id: string, target: string | null) => {
-    if (!target) return 'End'
+    if (!target) return t('ai.scenario_generator.end')
     const idx = block?.scenarios.findIndex((s) => s.id === target)
-    return idx != null && idx >= 0 ? `Node ${idx + 1}` : 'End'
+    return idx != null && idx >= 0 ? t('ai.scenario_generator.node_number', { number: idx + 1 }) : t('ai.scenario_generator.end')
   }
 
   const modalContent = (
     <div className="flex flex-col h-full">
+      <AIAccentLine />
       {/* Tabs */}
-      <div className="flex items-center gap-1 px-4 pt-3">
+      <div className={`flex items-center gap-1 px-4 pt-3 ${aiSurface.header}`}>
         <button
           onClick={() => setTab('generate')}
           className={`px-3 py-1.5 rounded-lg text-sm flex items-center gap-1.5 transition-colors ${
             tab === 'generate' ? 'bg-neutral-900 text-white' : 'text-neutral-500 hover:bg-neutral-100'
           }`}
         >
-          <MagicWand weight="duotone" size={15} /> Generate
+          <AIMark size={16} alt="" /> {t('ai.scenario_generator.generate')}
         </button>
         <button
           onClick={() => setTab('history')}
@@ -159,7 +164,7 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
             tab === 'history' ? 'bg-neutral-900 text-white' : 'text-neutral-500 hover:bg-neutral-100'
           }`}
         >
-          <ClockCounterClockwise weight="duotone" size={15} /> History
+          <ClockCounterClockwise weight="duotone" size={15} /> {t('ai.scenario_generator.history')}
         </button>
       </div>
 
@@ -172,14 +177,14 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
               rows={2}
               placeholder={
                 activityUuid
-                  ? 'What should the scenario be about? (grounded on this activity)'
-                  : 'What should the interactive scenario be about?'
+                  ? t('ai.scenario_generator.placeholder_grounded')
+                  : t('ai.scenario_generator.placeholder')
               }
-              className="w-full p-3 border border-neutral-200 rounded-xl resize-none focus:outline-hidden focus:ring-2 focus:ring-neutral-900/10 text-sm"
+              className={`w-full p-3 resize-none focus:outline-hidden text-sm placeholder:text-neutral-400 ${aiSurface.prompt}`}
             />
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-1.5 text-xs text-neutral-500">
-                Nodes
+                {t('ai.scenario_generator.nodes')}
                 <input
                   type="number"
                   min={2}
@@ -190,27 +195,27 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
                 />
               </label>
               <div className="grow" />
-              <button
-                onClick={handleGenerate}
-                disabled={generating || !prompt.trim()}
-                className="px-3 py-2 rounded-lg bg-neutral-900 text-white text-sm flex items-center gap-1.5 nice-shadow disabled:opacity-40 transition-opacity"
-              >
-                {generating ? <CircleNotch weight="duotone" size={15} className="animate-spin" /> : <Sparkle weight="duotone" size={15} />}
-                {block ? 'Regenerate' : generating ? 'Generating' : 'Generate'}
-              </button>
+              <AIButton onClick={handleGenerate} disabled={!prompt.trim()} loading={generating}>
+                {block ? t('ai.scenario_generator.regenerate') : generating ? t('ai.scenario_generator.generating') : t('ai.scenario_generator.generate')}
+              </AIButton>
             </div>
             {error && <p className="text-xs text-rose-500">{error}</p>}
-            <p className="text-[11px] text-neutral-400">Generating a scenario uses AI credits.</p>
+            <p className="text-[11px] text-neutral-400">{t('ai.scenario_generator.credits_note')}</p>
           </div>
 
           {/* Editable preview */}
           <div className="flex-1 overflow-y-auto p-4 bg-neutral-50/50">
             {!block && !generating && (
               <p className="text-center text-sm text-neutral-400 mt-6">
-                Your branching scenario will appear here to review before inserting.
+                {t('ai.scenario_generator.empty_preview')}
               </p>
             )}
-            {generating && <div className="w-full h-24 rounded-xl bg-neutral-100 animate-pulse" />}
+            {generating && (
+              <div className="bg-white rounded-xl p-4 nice-shadow space-y-3">
+                <AIThinking label={t('ai.scenario_generator.generating')} />
+                <AIShimmer lines={3} />
+              </div>
+            )}
             {block && (
               <div className="space-y-4">
                 <p className="text-sm font-semibold text-neutral-700 flex items-center gap-1.5">
@@ -220,8 +225,7 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
                   <div key={node.id} className="bg-white rounded-lg p-4 nice-shadow">
                     <div className="flex items-center gap-2 mb-2">
                       <span className="text-xs font-bold text-neutral-400">
-                        Node {ni + 1}
-                        {block.currentScenarioId === node.id && ' · start'}
+                        {block.currentScenarioId === node.id ? t('ai.scenario_generator.node_start', { number: ni + 1 }) : t('ai.scenario_generator.node_number', { number: ni + 1 })}
                       </span>
                     </div>
                     <textarea
@@ -239,7 +243,7 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
                             className="flex-1 text-neutral-700 bg-transparent border-0 text-sm outline-none"
                           />
                           <span className="text-[11px] text-neutral-400 flex items-center gap-1 whitespace-nowrap">
-                            <ArrowRight weight="duotone" size={12} /> {nodeLabel(node.id, opt.nextScenarioId)}
+                            <ArrowRight weight="duotone" size={12} data-dir-flip /> {nodeLabel(node.id, opt.nextScenarioId)}
                           </span>
                         </div>
                       ))}
@@ -254,9 +258,9 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
             <div className="border-t border-neutral-100 p-3 flex justify-end">
               <button
                 onClick={handleInsert}
-                className="px-4 py-2 rounded-lg bg-neutral-900 text-white text-sm flex items-center gap-1.5 nice-shadow"
+                className={buttonClass('primary', 'md')}
               >
-                <ArrowElbowDownLeft weight="duotone" size={15} /> Insert into editor
+                <ArrowElbowDownLeft weight="duotone" size={15} data-dir-flip /> {t('ai.scenario_generator.insert')}
               </button>
             </div>
           )}
@@ -264,16 +268,16 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
       ) : (
         <div className="flex-1 overflow-y-auto p-4">
           {historyLoading ? (
-            <p className="text-center text-sm text-neutral-400 mt-6">Loading…</p>
+            <p className="text-center text-sm text-neutral-400 mt-6">{t('common.loading')}</p>
           ) : history.length === 0 ? (
-            <p className="text-center text-sm text-neutral-400 mt-6">No generated scenarios yet.</p>
+            <p className="text-center text-sm text-neutral-400 mt-6">{t('ai.scenario_generator.no_history')}</p>
           ) : (
             <div className="space-y-2">
               {history.map((h) => (
                 <div key={h.ai_generation_uuid} className="flex items-center gap-3 bg-white rounded-lg p-3 nice-shadow">
                   <div className="flex-1 min-w-0">
                     <p className="text-sm text-neutral-700 truncate">{h.prompt}</p>
-                    <p className="text-[11px] text-neutral-400">{h.scenario?.scenarios?.length || 0} node(s)</p>
+                    <p className="text-[11px] text-neutral-400">{t('ai.scenario_generator.node_count', { count: h.scenario?.scenarios?.length || 0 })}</p>
                   </div>
                   <button
                     onClick={() => {
@@ -283,12 +287,12 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
                     }}
                     className="px-3 py-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-sm text-neutral-700"
                   >
-                    Load
+                    {t('ai.scenario_generator.load')}
                   </button>
                   <button
                     onClick={() => handleDeleteHistory(h.ai_generation_uuid)}
                     className="p-1.5 rounded-lg hover:bg-neutral-100 text-neutral-400"
-                    title="Delete"
+                    title={t('common.delete')}
                   >
                     <Trash weight="duotone" size={15} />
                   </button>
@@ -303,7 +307,8 @@ const AIScenarioGeneratorModal: React.FC<AIScenarioGeneratorModalProps> = ({
 
   return (
     <Modal
-      dialogTitle="Generate a scenario with AI"
+      dialogTitle={t('ai.scenario_generator.dialog_title')}
+      icon={<AIMark size={32} alt="" />}
       dialogContent={modalContent}
       onOpenChange={onClose}
       isDialogOpen={isOpen}

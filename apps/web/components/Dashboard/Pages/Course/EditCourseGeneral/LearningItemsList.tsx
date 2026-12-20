@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef, memo, useCallback, useMemo, lazy, Suspense } from 'react';
-import { Plus, X, Link as LinkIcon, ExternalLink, GripVertical } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { Plus, X, Link as LinkIcon, ArrowSquareOut, DotsSixVertical } from '@phosphor-icons/react'
+import { useColorScheme } from '@components/Contexts/ColorSchemeContext'
 const Picker = lazy(() => import('@emoji-mart/react'));
 
 interface LearningItem {
@@ -31,6 +33,8 @@ const parseItems = (value: string): LearningItem[] => {
 const newId = () => `l_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
 const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) => {
+  const { t } = useTranslation();
+  const { colorScheme } = useColorScheme();
   // Fully controlled: items are always derived from `value`.
   // Tab switches and remounts stay in sync without a local shadow copy.
   const items = useMemo(() => parseItems(value), [value]);
@@ -114,11 +118,11 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
 
   return (
     <div className="space-y-1.5">
-      <div className="rounded-xl border border-gray-200 bg-white divide-y divide-gray-100">
+      <div className="rounded-xl ring-1 ring-inset ring-neutral-200 bg-white divide-y divide-neutral-100">
         {isEmpty && (
           <div className="px-4 py-8 text-center">
-            <div className="text-sm text-gray-400 mb-1">No learning objectives yet</div>
-            <div className="text-xs text-gray-300">Click “Add” below to create the first one.</div>
+            <div className="text-sm font-medium text-neutral-500 mb-1">{t('dashboard.courses.general.learning_items.empty_title')}</div>
+            <div className="text-xs text-neutral-400">{t('dashboard.courses.general.learning_items.empty_hint')}</div>
           </div>
         )}
 
@@ -137,10 +141,10 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                   draggable
                   onDragStart={onDragStart(item.id)}
                   onDragEnd={() => setDragId(null)}
-                  className="shrink-0 text-gray-300 hover:text-gray-500 cursor-grab active:cursor-grabbing p-0.5"
-                  title="Drag to reorder"
+                  className="shrink-0 text-neutral-300 hover:text-neutral-500 cursor-grab active:cursor-grabbing p-0.5"
+                  title={t('library.sort.drag_to_reorder')}
                 >
-                  <GripVertical size={14} />
+                  <DotsSixVertical size={14} />
                 </div>
 
                 {/* Emoji button */}
@@ -148,21 +152,21 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                   <button
                     type="button"
                     onClick={() => setShowEmojiPicker(showEmojiPicker === item.id ? null : item.id)}
-                    className="w-8 h-8 flex items-center justify-center text-xl leading-none rounded-md hover:bg-gray-50 transition-colors select-none"
-                    title="Change emoji"
+                    className="w-8 h-8 flex items-center justify-center text-xl leading-none rounded-lg hover:bg-neutral-100 transition-colors select-none"
+                    title={t('dashboard.courses.general.learning_items.change_emoji')}
                   >
                     {item.emoji}
                   </button>
                   {showEmojiPicker === item.id && (
-                    <div ref={pickerRef} className="absolute z-50 top-9 left-0">
+                    <div ref={pickerRef} className="absolute z-50 top-9 start-0">
                       <Suspense fallback={
-                        <div className="p-3 text-xs text-gray-400 bg-white border border-gray-200 rounded-lg shadow-lg w-[280px]">
-                          Loading…
+                        <div className="p-3 text-xs text-neutral-400 bg-white rounded-xl nice-shadow w-[280px]">
+                          {t('common.loading')}
                         </div>
                       }>
                         <Picker
                           onEmojiSelect={(e: any) => updateEmoji(item.id, e.native)}
-                          theme="light"
+                          theme={colorScheme}
                           previewPosition="none"
                           searchPosition="top"
                           maxFrequentRows={0}
@@ -179,8 +183,8 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                   type="text"
                   value={item.text}
                   onChange={(e) => updateText(item.id, e.target.value)}
-                  placeholder="What will learners achieve?"
-                  className="flex-1 min-w-0 text-sm text-gray-700 bg-transparent border-none outline-none placeholder:text-gray-300 py-1"
+                  placeholder={t('dashboard.courses.general.learning_items.placeholder')}
+                  className="flex-1 min-w-0 text-sm text-neutral-800 bg-transparent border-none outline-none placeholder:text-neutral-400 py-1"
                 />
 
                 {/* Link chip (when link is set) */}
@@ -188,15 +192,15 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                   <button
                     type="button"
                     onClick={() => setExpandedLink(item.id)}
-                    className="flex items-center gap-1 text-[11px] text-blue-600 bg-blue-50 hover:bg-blue-100 px-2 py-1 rounded-full shrink-0 transition-colors"
+                    className="flex items-center gap-1 text-[11px] font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 px-2 py-1 rounded-full shrink-0 transition-colors"
                     title={item.link}
                   >
-                    <ExternalLink size={10} />
+                    <ArrowSquareOut size={10} />
                     <span className="max-w-[96px] truncate">{item.link.replace(/^https?:\/\//, '')}</span>
                   </button>
                 )}
 
-                {/* Action buttons — always visible but muted */}
+                {/* Action buttons, always visible but muted */}
                 <div className="flex items-center gap-0.5 shrink-0">
                   {!item.link && (
                     <button
@@ -205,8 +209,8 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                         setExpandedLink(expandedLink === item.id ? null : item.id);
                         setTimeout(() => linkInputRefs.current[item.id]?.focus(), 0);
                       }}
-                      className="p-1.5 text-gray-300 hover:text-blue-500 hover:bg-blue-50 rounded transition-colors"
-                      title="Add link"
+                      className="p-1.5 text-neutral-300 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-colors"
+                      title={t('dashboard.courses.general.learning_items.add_link')}
                     >
                       <LinkIcon size={13} />
                     </button>
@@ -214,8 +218,8 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                   <button
                     type="button"
                     onClick={() => removeItem(item.id)}
-                    className="p-1.5 text-gray-300 hover:text-red-500 hover:bg-red-50 rounded transition-colors"
-                    title="Remove"
+                    className="p-1.5 text-neutral-300 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                    title={t('boards.members.remove')}
                   >
                     <X size={13} />
                   </button>
@@ -225,8 +229,8 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
               {/* Inline link editor */}
               {expandedLink === item.id && (
                 <div className="px-12 pb-2.5 -mt-0.5">
-                  <div className="flex items-center gap-2 bg-gray-50 rounded-md px-2.5 py-1.5 border border-gray-100">
-                    <LinkIcon size={12} className="text-gray-400 shrink-0" />
+                  <div className="flex items-center gap-2 bg-neutral-50 rounded-lg px-2.5 py-1.5 ring-1 ring-inset ring-neutral-200">
+                    <LinkIcon size={12} className="text-neutral-400 shrink-0" />
                     <input
                       ref={(el) => { linkInputRefs.current[item.id] = el; }}
                       type="url"
@@ -234,24 +238,24 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
                       onChange={(e) => updateLink(item.id, e.target.value)}
                       onBlur={() => { if (!item.link) setExpandedLink(null); }}
                       placeholder="https://..."
-                      className="flex-1 text-xs text-gray-700 bg-transparent border-none outline-none placeholder:text-gray-300"
+                      className="flex-1 text-xs text-neutral-800 bg-transparent border-none outline-none placeholder:text-neutral-400"
                       autoFocus
                     />
                     {item.link ? (
                       <button
                         type="button"
                         onClick={() => clearLink(item.id)}
-                        className="text-[10px] text-gray-400 hover:text-red-500 transition-colors shrink-0"
+                        className="text-[11px] font-medium text-neutral-400 hover:text-rose-600 transition-colors shrink-0"
                       >
-                        Remove
+                        {t('boards.members.remove')}
                       </button>
                     ) : (
                       <button
                         type="button"
                         onClick={() => setExpandedLink(null)}
-                        className="text-[10px] text-gray-400 hover:text-gray-600 transition-colors shrink-0"
+                        className="text-[11px] font-medium text-neutral-400 hover:text-neutral-700 transition-colors shrink-0"
                       >
-                        Close
+                        {t('common.close')}
                       </button>
                     )}
                   </div>
@@ -264,15 +268,15 @@ const LearningItemsList = ({ value, onChange, error }: LearningItemsListProps) =
         <button
           type="button"
           onClick={addItem}
-          className="flex items-center gap-2 w-full px-4 py-2.5 text-sm text-gray-500 hover:text-gray-700 hover:bg-gray-50 transition-colors rounded-b-xl"
+          className="flex items-center gap-2 w-full px-4 py-2.5 text-sm font-semibold text-neutral-500 hover:text-neutral-900 hover:bg-neutral-50 transition-colors rounded-b-xl"
         >
-          <Plus size={13} className="text-blue-500 shrink-0" />
-          Add learning objective
+          <Plus size={14} className="shrink-0" />
+          {t('dashboard.courses.general.learning_items.add')}
         </button>
       </div>
 
       {error && (
-        <p className="text-xs text-red-500 px-1">{error}</p>
+        <p className="text-xs font-medium text-rose-600 px-1">{error}</p>
       )}
     </div>
   );

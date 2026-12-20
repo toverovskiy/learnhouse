@@ -8,13 +8,15 @@ re-enqueue) but for caption generation: resolve the hosted video → extract aud
 
 Design mirrors ``hls_jobs`` deliberately so both pipelines behave identically under
 pod churn. Reuses the AI layer (``src.services.ai.llm``) and org credit metering
-(``reserve_ai_credit``/``refund_ai_credit``).
+(``src.services.ai.metering``: reserved, metered, settled; refunded on failure).
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
+import uuid
 import tempfile
 from datetime import datetime, timezone
 from typing import Optional
@@ -29,24 +31,43 @@ from src.db.courses.activities import Activity, ActivitySubTypeEnum
 from src.db.courses.courses import Course
 from src.db.organizations import Organization
 from src.services.ai import captions as cap
+from src.services.ai.rag.media import Media, read_transcript
+from src.services.ai.rag.queue import index_activity
 from src.services.courses.transfer.storage_utils import (
     is_s3_enabled,
     upload_directory_to_s3,
 )
-from src.services.utils.hls_jobs import _fetch_source  # reuse the R2 download helper
+from src.services.courses.activities.video import (
+    MAX_CAPTION_LANGUAGES,
+    _CAPTION_LANG_RE,
+)
+from src.services.utils.hls_jobs import _fetch_source, _safe_filename
+from src.services.utils.idle_poll import IdleBackoff
 
 logger = logging.getLogger(__name__)
 
 REDIS_QUEUE_KEY = "learnhouse:captions:queue"
+# Per-activity "already queued" marker so repeated saves can't stack jobs.
+# Cleared when the job finishes; the TTL covers a worker dying mid-job.
+QUEUED_MARKER_PREFIX = "caption_queued:"
+QUEUED_MARKER_TTL_SECONDS = 60 * 60
+# Charge token per caption request (see enqueue / _charge_key).
+JOB_TOKEN_PREFIX = "captions:job_token:"
+JOB_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 JOB_TIMEOUT_SECONDS = 40 * 60
 CONSUMER_POLL_SECONDS = 2
 STALE_PROCESSING_SECONDS = 20 * 60
 REAPER_INTERVAL_SECONDS = 5 * 60
+# How many consecutive background failures (queue polls, reaper passes) it takes
+# before we treat the condition as a real outage rather than a blip.
+CONSECUTIVE_POLL_FAILURES_BEFORE_ERROR = 3
 
 _consumer_task: Optional["asyncio.Task"] = None
 _reaper_task: Optional["asyncio.Task"] = None
 _children: set = set()
 _inflight: set = set()
+# This process's consumer back-off; an enqueue here wakes it (see idle_poll).
+_backoff: Optional[IdleBackoff] = None
 
 
 def concurrency() -> int:
@@ -58,6 +79,15 @@ def concurrency() -> int:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# Target languages translated at the same time in one caption job.
+TRANSLATE_CONCURRENCY = 3
+
+
+def _write_text(path: str, text: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 # --------------------------------------------------------------------------
@@ -118,9 +148,40 @@ def enqueue(activity_uuid: str) -> None:
         logger.warning("Captions: no Redis; cannot enqueue %s", activity_uuid)
         return
     try:
+        if not client.set(
+            f"{QUEUED_MARKER_PREFIX}{activity_uuid}", "1",
+            nx=True, ex=QUEUED_MARKER_TTL_SECONDS,
+        ):
+            logger.info("Captions: %s already queued; skipping", activity_uuid)
+            return
+        # A fresh request gets a new charge token; the reaper's re-enqueue of a
+        # crashed job keeps it, so a retried job is never charged twice.
+        client.set(f"{JOB_TOKEN_PREFIX}{activity_uuid}", uuid.uuid4().hex, ex=JOB_TOKEN_TTL_SECONDS)
         client.rpush(REDIS_QUEUE_KEY, activity_uuid)
     except Exception as e:
         logger.warning("Captions: could not enqueue %s: %s", activity_uuid, e)
+        return
+    if _backoff is not None:
+        _backoff.wake()
+
+
+def _charge_key(activity_uuid: str) -> str:
+    """Idempotency key of this caption job's AI charge (see enqueue)."""
+    token = None
+    try:
+        client = get_redis_client()
+        raw = client.get(f"{JOB_TOKEN_PREFIX}{activity_uuid}") if client else None
+        token = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
+    except Exception:
+        token = None
+    return f"captions:{activity_uuid}:{token or uuid.uuid4().hex}"
+
+
+def _clear_queued_marker(client, activity_uuid: str) -> None:
+    try:
+        client.delete(f"{QUEUED_MARKER_PREFIX}{activity_uuid}")
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -139,11 +200,16 @@ async def _resolve(activity_uuid: str) -> Optional[dict]:
         captions = (a.extra_metadata or {}).get("captions") or {}
         if not filename or not captions.get("enabled"):
             return None
+        # Stored values are re-checked here: the reaper re-queues jobs without
+        # going through configure_captions, and the filename becomes a key.
+        if not isinstance(filename, str) or not _safe_filename(filename):
+            return None
         org = (await db.execute(select(Organization).where(Organization.id == a.org_id))).scalars().first()
         course = (await db.execute(select(Course).where(Course.id == a.course_id))).scalars().first()
         if not org or not course:
             return None
         return {
+            "activity_id": a.id,
             "org_id": a.org_id,
             "org_uuid": org.org_uuid,
             "course_uuid": course.course_uuid,
@@ -152,9 +218,34 @@ async def _resolve(activity_uuid: str) -> Optional[dict]:
         }
 
 
+def _valid_targets(languages) -> list[dict]:
+    """Target languages with a well-formed code, deduped and capped, exactly as
+    configure_captions accepts them. A code becomes a file and storage key name."""
+    targets: list[dict] = []
+    seen: set[str] = set()
+    for entry in languages if isinstance(languages, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        code = entry.get("code")
+        if not isinstance(code, str) or not _CAPTION_LANG_RE.match(code) or code in seen:
+            continue
+        seen.add(code)
+        targets.append(dict(entry))
+    return targets[:MAX_CAPTION_LANGUAGES]
+
+
+def _vtt_path(out_dir: str, code: str) -> str:
+    """Output path for one language, refused unless it stays inside ``out_dir``."""
+    base = os.path.realpath(out_dir)
+    path = os.path.realpath(os.path.join(base, f"{code}.vtt"))
+    if os.path.dirname(path) != base:
+        raise ValueError(f"unsafe caption language code: {code!r}")
+    return path
+
+
 async def generate_activity_captions(activity_uuid: str) -> bool:
     """Full caption job: transcribe + translate + upload. Returns True on (partial)
-    success. Never raises for expected failures — records status instead."""
+    success. Never raises for expected failures; records status instead."""
     info = await _resolve(activity_uuid)
     if not info:
         logger.warning("Captions: nothing to generate for %s", activity_uuid)
@@ -169,7 +260,11 @@ async def generate_activity_captions(activity_uuid: str) -> bool:
     captions_prefix = f"{base}/captions"
     cfg = info["captions"]
     source_language = cfg.get("source_language") or "auto"
-    targets = [dict(x) for x in (cfg.get("languages") or []) if x.get("code")]
+    if source_language != "auto" and not (
+        isinstance(source_language, str) and _CAPTION_LANG_RE.match(source_language)
+    ):
+        source_language = "auto"
+    targets = _valid_targets(cfg.get("languages"))
     if not targets:
         await _patch_captions(activity_uuid, status="failed", error="no_languages")
         return False
@@ -177,69 +272,97 @@ async def generate_activity_captions(activity_uuid: str) -> bool:
     await _patch_captions(activity_uuid, status="processing", error=None)
 
     # Credit metering + generation are deferred to the LLM layer; import lazily.
-    from src.security.features_utils.usage import (
-        check_feature_enabled,
-        refund_ai_credit,
-        reserve_ai_credit,
-    )
+    from src.security.features_utils.usage import check_feature_enabled
+    from src.services.ai import metering
     from src.services.ai.llm import model_for_tier
 
     model_name = model_for_tier("standard")
-    reserved = 0
+    meter = None
+    need_translation = [
+        t for t in targets
+        if not (source_language != "auto" and t["code"] == source_language)
+    ]
+    # The AI search index may already hold a transcript of this exact file;
+    # reusing it skips the download and the transcription charge.
+    existing_transcript = await read_transcript(
+        Media(org_id=org_id, owner="activity", owner_id=info["activity_id"], source_key=src_key)
+    )
     try:
         with tempfile.TemporaryDirectory() as td:
-            # 1. Download source video + extract audio.
-            local_src = os.path.join(td, os.path.basename(info["filename"]))
-            if not await asyncio.to_thread(_fetch_source, src_key, local_src):
-                await _patch_captions(activity_uuid, status="failed", error="source_unavailable")
-                return False
-            audio_dir = os.path.join(td, "audio")
-            os.makedirs(audio_dir, exist_ok=True)
-            chunks = await cap.extract_audio_chunks(local_src, audio_dir)
-            if not chunks:
-                await _patch_captions(activity_uuid, status="failed", error="audio_extract_failed")
-                return False
-            duration = await cap.probe_duration(local_src)
+            if existing_transcript:
+                chunks = []
+                # No transcription: one credit per language to translate.
+                charge = {"minimum": max(1, len(need_translation))}
+            else:
+                # 1. Download source video + extract audio.
+                local_src = os.path.join(td, os.path.basename(info["filename"]))
+                if not await asyncio.to_thread(_fetch_source, src_key, local_src):
+                    await _patch_captions(activity_uuid, status="failed", error="source_unavailable")
+                    return False
+                audio_dir = os.path.join(td, "audio")
+                os.makedirs(audio_dir, exist_ok=True)
+                chunks = await cap.extract_audio_chunks(local_src, audio_dir)
+                if not chunks:
+                    await _patch_captions(activity_uuid, status="failed", error="audio_extract_failed")
+                    return False
+                duration = await cap.probe_duration(local_src)
+                # Charged per started minute of video (transcription); the
+                # reservation also covers the languages to translate, and the
+                # job settles on its real usage.
+                minutes = max(1, math.ceil((duration or 0) / 60))
+                charge = {
+                    "units": minutes,
+                    "estimate": minutes + len(need_translation) * math.ceil(minutes / 2),
+                }
 
-            # 2. Credit gate (feature + atomic reserve). Cost scales with duration
-            #    + number of languages that need a real translation.
-            need_translation = [
-                t for t in targets
-                if not (source_language != "auto" and t["code"] == source_language)
-            ]
-            cost = cap.estimate_credits(duration, len(need_translation))
+            # 2. Credit gate (feature + atomic reserve).
             async with _async_session_factory() as db:
                 await check_feature_enabled("ai", org_id, db)
-                await reserve_ai_credit(org_id, db, amount=cost)
-            reserved = cost
+                meter = await metering.start(
+                    "captions", org_id=org_id, db=db, charge_key=_charge_key(activity_uuid), **charge
+                )
 
-            # 3. Transcribe once (source language).
-            source_vtt = await cap.transcribe_to_vtt(chunks, model_name, source_language)
+            # 3. Transcribe once (source language). Every model call below is
+            # metered on this job's charge.
+            with metering.use_meter(meter):
+                source_vtt = existing_transcript or await cap.transcribe_to_vtt(chunks, model_name, source_language)
 
-            # 4. Produce a VTT per target language (translate unless it IS the source).
-            out_dir = os.path.join(td, "captions")
-            os.makedirs(out_dir, exist_ok=True)
-            done = 0
-            for t in targets:
-                code = t["code"]
-                await _set_lang_status(activity_uuid, code, "processing")
-                try:
-                    if source_language != "auto" and code == source_language:
-                        vtt = source_vtt
-                    else:
-                        vtt = await cap.translate_vtt(source_vtt, t.get("label") or code, model_name)
-                    with open(os.path.join(out_dir, f"{code}.vtt"), "w", encoding="utf-8") as f:
-                        f.write(vtt)
-                    await _set_lang_status(activity_uuid, code, "ready")
-                    done += 1
-                except Exception as e:  # one language failing must not sink the rest
-                    logger.error("Captions: %s lang %s failed: %s", activity_uuid, code, e)
-                    await _set_lang_status(activity_uuid, code, "failed")
+            with metering.use_meter(meter):
+                # 4. Produce a VTT per target language (translate unless it IS the source).
+                out_dir = os.path.join(td, "captions")
+                os.makedirs(out_dir, exist_ok=True)
+                # Languages are translated a few at a time (each is one long
+                # model call). Status writes rewrite the whole captions
+                # entry, so they go one at a time.
+                status_lock = asyncio.Lock()
+                sem = asyncio.Semaphore(TRANSLATE_CONCURRENCY)
+
+                async def set_status(code: str, status: str) -> None:
+                    async with status_lock:
+                        await _set_lang_status(activity_uuid, code, status)
+
+                async def produce(t: dict) -> bool:
+                    code = t["code"]
+                    async with sem:
+                        await set_status(code, "processing")
+                        try:
+                            if source_language != "auto" and code == source_language:
+                                vtt = source_vtt
+                            else:
+                                vtt = await cap.translate_vtt(source_vtt, t.get("label") or code, model_name)
+                            await asyncio.to_thread(_write_text, _vtt_path(out_dir, code), vtt)
+                            await set_status(code, "ready")
+                            return True
+                        except Exception as e:  # one language failing must not sink the rest
+                            logger.error("Captions: %s lang %s failed: %s", activity_uuid, code, e)
+                            await set_status(code, "failed")
+                            return False
+
+                done = sum(await asyncio.gather(*(produce(t) for t in targets)))
 
             if done == 0:
                 await _patch_captions(activity_uuid, status="failed", error="all_languages_failed")
-                if reserved:
-                    refund_ai_credit(org_id, amount=reserved)
+                await meter.settle(failed=True)
                 return False
 
             # 5. Upload the produced VTTs to R2 (or copy locally in filesystem mode).
@@ -251,30 +374,42 @@ async def generate_activity_captions(activity_uuid: str) -> bool:
                 ok = True
             if not ok:
                 await _patch_captions(activity_uuid, status="failed", error="upload_failed")
-                if reserved:
-                    refund_ai_credit(org_id, amount=reserved)
+                await meter.settle(failed=True)
                 return False
 
+        await meter.settle()
         await _patch_captions(
             activity_uuid,
             status="ready" if done == len(targets) else "partial",
             error=None,
         )
         logger.info("Captions ready for %s (%s/%s langs)", activity_uuid, done, len(targets))
+        index_activity(info["activity_id"])
+        # New captions mean new chapters. A chapters failure is recorded on its
+        # own status and never turns a caption success into a failure.
+        try:
+            from src.services.utils.chapter_jobs import generate_activity_chapters
+
+            await generate_activity_chapters(activity_uuid, force=True)
+        except Exception:
+            logger.exception("Chapters after captions failed for %s", activity_uuid)
         return True
     except HTTPException as e:
-        # e.g. AI disabled or quota exceeded (reserve raises 403) — do NOT refund
-        # (nothing was reserved on a 403), record a clear status.
+        # e.g. AI disabled, quota exceeded (reserve raises 403) or this job's
+        # charge already taken (409, a retried job): nothing to refund, record
+        # a clear status.
         detail = getattr(e, "detail", "ai_error")
         await _patch_captions(activity_uuid, status="failed", error=str(detail)[:200])
         return False
     except asyncio.CancelledError:
+        if meter is not None and not meter.settled:
+            await meter.settle(failed=True)
         raise
     except Exception as e:
         logger.error("Captions job crashed for %s: %s", activity_uuid, e)
         await _patch_captions(activity_uuid, status="failed", error="exception")
-        if reserved:
-            refund_ai_credit(org_id, amount=reserved)
+        if meter is not None and not meter.settled:
+            await meter.settle(failed=True)
         return False
 
 
@@ -287,15 +422,18 @@ async def _consumer_loop(poll_seconds: int = CONSUMER_POLL_SECONDS) -> None:
     if not client:
         logger.warning("Captions consumer: Redis unavailable; not started")
         return
+    global _backoff
     sem = asyncio.Semaphore(concurrency())
+    backoff = _backoff = IdleBackoff(poll_seconds)
     logger.info("Captions in-app consumer started (concurrency=%s)", concurrency())
 
     async def _run(uuid: str) -> None:
         _inflight.add(uuid)
+        requeued = False
         try:
             await asyncio.wait_for(generate_activity_captions(uuid), timeout=JOB_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            logger.error("Captions: job %s exceeded %ss — marking failed", uuid, JOB_TIMEOUT_SECONDS)
+            logger.error("Captions: job %s exceeded %ss, marking failed", uuid, JOB_TIMEOUT_SECONDS)
             try:
                 await _patch_captions(uuid, status="failed", error="timeout")
             except Exception:
@@ -303,31 +441,43 @@ async def _consumer_loop(poll_seconds: int = CONSUMER_POLL_SECONDS) -> None:
         except asyncio.CancelledError:
             try:
                 client.rpush(REDIS_QUEUE_KEY, uuid)
+                requeued = True
             except Exception:
                 pass
             raise
         except Exception as e:
             logger.error("Captions consumer: job %s failed: %s", uuid, e)
         finally:
+            if not requeued:
+                _clear_queued_marker(client, uuid)
             _inflight.discard(uuid)
             sem.release()
+
+    # A single failed poll means nothing. Redis read timeouts happen on an idle
+    # connection and the next poll reconnects. Only a *run* of failures means
+    # Redis is actually down.
+    poll_failures = 0
 
     while True:
         await sem.acquire()
         try:
             item = await asyncio.to_thread(client.lpop, REDIS_QUEUE_KEY)
+            poll_failures = 0
         except asyncio.CancelledError:
             sem.release()
             raise
         except Exception as e:
-            logger.error("Captions consumer: poll error: %s", e)
+            poll_failures += 1
+            log = logger.error if poll_failures >= CONSECUTIVE_POLL_FAILURES_BEFORE_ERROR else logger.warning
+            log("Captions consumer: poll error (%s in a row): %s", poll_failures, e)
             sem.release()
             await asyncio.sleep(poll_seconds)
             continue
         if not item:
             sem.release()
-            await asyncio.sleep(poll_seconds)
+            await backoff.idle()
             continue
+        backoff.found()
         activity_uuid = item.decode() if isinstance(item, (bytes, bytearray)) else item
         task = asyncio.create_task(_run(activity_uuid))
         _children.add(task)
@@ -373,14 +523,18 @@ async def _requeue_stale_processing(stale_after: int = STALE_PROCESSING_SECONDS)
 
 
 async def _reaper_loop(interval: int = REAPER_INTERVAL_SECONDS) -> None:
+    failures = 0
     while True:
         await asyncio.sleep(interval)
         try:
             await _requeue_stale_processing()
+            failures = 0
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.error("Captions reaper error: %s", e)
+            failures += 1
+            log = logger.error if failures >= CONSECUTIVE_POLL_FAILURES_BEFORE_ERROR else logger.warning
+            log("Captions reaper error (%s in a row): %s", failures, e)
 
 
 def start_consumer() -> None:

@@ -15,9 +15,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@components/ui/dialog'
-import UnsplashImagePicker from '@components/Dashboard/Pages/Course/EditCourseGeneral/UnsplashImagePicker'
 import AIImageButton from '@components/Objects/AI/AIImageButton'
 import toast from 'react-hot-toast'
+import { useTranslation } from 'react-i18next'
 import { SafeImage } from '@components/Objects/SafeImage'
 
 interface CommunityThumbnailModalProps {
@@ -37,6 +37,7 @@ export function CommunityThumbnailModal({
   community,
   orgSlug,
 }: CommunityThumbnailModalProps) {
+  const { t } = useTranslation()
   const session = useLHSession() as any
   const router = useRouter()
   const org = useOrg() as any
@@ -46,7 +47,6 @@ export function CommunityThumbnailModal({
 
   const [localThumbnail, setLocalThumbnail] = useState<{ file: File; url: string } | null>(null)
   const [isLoading, setIsLoading] = useState(false)
-  const [showUnsplashPicker, setShowUnsplashPicker] = useState(false)
 
   const showError = (message: string) => {
     toast.error(message, {
@@ -57,12 +57,12 @@ export function CommunityThumbnailModal({
 
   const validateFile = (file: File): boolean => {
     if (!VALID_IMAGE_MIME_TYPES.includes(file.type as ValidImageMimeType)) {
-      showError(`Invalid file type: ${file.type}. Please upload only PNG or JPG/JPEG images`)
+      showError(t('communities.thumbnail_modal.invalid_type', { type: file.type }))
       return false
     }
 
     if (file.size > MAX_FILE_SIZE) {
-      showError(`File size (${(file.size / 1024 / 1024).toFixed(2)}MB) exceeds the 8MB limit`)
+      showError(t('communities.thumbnail_modal.file_too_large', { size: (file.size / 1024 / 1024).toFixed(2) }))
       return false
     }
 
@@ -73,7 +73,7 @@ export function CommunityThumbnailModal({
     const file = event.target.files?.[0]
 
     if (!file) {
-      showError('Please select a file')
+      showError(t('communities.thumbnail_modal.select_file'))
       return
     }
 
@@ -87,17 +87,17 @@ export function CommunityThumbnailModal({
     await uploadThumbnail(file)
   }
 
-  const handleUnsplashSelect = async (imageUrl: string) => {
+  const handleRemoteImageSelect = async (imageUrl: string) => {
     try {
       setIsLoading(true)
       const response = await fetch(imageUrl)
       const blob = await response.blob()
 
       if (!VALID_IMAGE_MIME_TYPES.includes(blob.type as ValidImageMimeType)) {
-        throw new Error('Invalid image format from Unsplash')
+        throw new Error('Invalid generated image format')
       }
 
-      const file = new File([blob], `unsplash_${Date.now()}.jpg`, { type: blob.type })
+      const file = new File([blob], `ai_image_${Date.now()}.jpg`, { type: blob.type })
 
       if (!validateFile(file)) {
         setIsLoading(false)
@@ -106,10 +106,9 @@ export function CommunityThumbnailModal({
 
       const blobUrl = URL.createObjectURL(file)
       setLocalThumbnail({ file, url: blobUrl })
-      setShowUnsplashPicker(false)
       await uploadThumbnail(file)
     } catch (_err) {
-      showError('Failed to process Unsplash image')
+      showError(t('communities.thumbnail_modal.generated_image_failed'))
       setIsLoading(false)
     }
   }
@@ -141,7 +140,7 @@ export function CommunityThumbnailModal({
         showError(res.HTTPmessage)
       } else {
         setLocalThumbnail(null)
-        toast.success('Thumbnail updated successfully', {
+        toast.success(t('communities.thumbnail_modal.updated'), {
           duration: 3000,
           position: 'top-center',
         })
@@ -149,7 +148,7 @@ export function CommunityThumbnailModal({
         onClose()
       }
     } catch (_err) {
-      showError('Failed to update thumbnail')
+      showError(t('communities.thumbnail_modal.update_failed'))
     } finally {
       setIsLoading(false)
     }
@@ -178,7 +177,7 @@ export function CommunityThumbnailModal({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ImageIcon size={20} />
-              Community Thumbnail
+              {t('communities.thumbnail_modal.title')}
             </DialogTitle>
           </DialogHeader>
 
@@ -188,13 +187,13 @@ export function CommunityThumbnailModal({
               {thumbnailUrl ? (
                 <SafeImage
                   src={thumbnailUrl}
-                  alt="Community thumbnail"
+                  alt={t('communities.thumbnail_modal.alt')}
                   className={`w-full h-full object-cover ${isLoading ? 'animate-pulse' : ''}`}
                 />
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center text-gray-400">
                   <ImageIcon size={48} strokeWidth={1} />
-                  <p className="text-sm mt-2">No thumbnail set</p>
+                  <p className="text-sm mt-2">{t('communities.thumbnail_modal.none')}</p>
                 </div>
               )}
             </div>
@@ -203,8 +202,8 @@ export function CommunityThumbnailModal({
             {isLoading && (
               <div className="flex justify-center">
                 <div className="font-medium text-sm text-green-800 bg-green-50 rounded-full px-4 py-2 flex items-center">
-                  <ArrowBigUpDash size={16} className="mr-2 animate-bounce" />
-                  Uploading...
+                  <ArrowBigUpDash size={16} className="me-2 animate-bounce" />
+                  {t('communities.thumbnail_modal.uploading')}
                 </div>
               </div>
             )}
@@ -225,18 +224,10 @@ export function CommunityThumbnailModal({
                   onClick={() => imageInputRef.current?.click()}
                 >
                   <UploadCloud size={16} />
-                  Upload Image
-                </button>
-                <button
-                  type="button"
-                  className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-gray-700 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors"
-                  onClick={() => setShowUnsplashPicker(true)}
-                >
-                  <ImageIcon size={16} />
-                  Browse Unsplash
+                  {t('communities.thumbnail_modal.upload_image')}
                 </button>
                 <AIImageButton
-                  onSelect={handleUnsplashSelect}
+                  onSelect={handleRemoteImageSelect}
                   onSelectFile={handleAIImageFile}
                   className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-gray-700 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors"
                 />
@@ -244,7 +235,7 @@ export function CommunityThumbnailModal({
             )}
 
             <p className="text-xs text-gray-500 text-center">
-              Supported formats: JPG, JPEG, PNG. Max file size: 8MB
+              {t('communities.thumbnail_modal.supported_formats')}
             </p>
           </div>
 
@@ -256,18 +247,11 @@ export function CommunityThumbnailModal({
               disabled={isLoading}
               className="px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50"
             >
-              Close
+              {t('common.close')}
             </button>
           </div>
         </DialogContent>
       </Dialog>
-
-      {showUnsplashPicker && (
-        <UnsplashImagePicker
-          onSelect={handleUnsplashSelect}
-          onClose={() => setShowUnsplashPicker(false)}
-        />
-      )}
     </>
   )
 }

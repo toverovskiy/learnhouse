@@ -5,37 +5,41 @@ import { getAPIUrl } from '@services/config/config'
 import { apiFetch } from '@services/utils/ts/requests'
 import { addFolderContent, addOrgRootContent } from '@services/folders/folders'
 import {
-  BookCopy,
-  Podcast,
-  Users,
-  LayoutGrid,
-  Gamepad2,
-  Search,
+  Books,
+  MicrophoneStage,
+  SquaresFour,
+  Lightning,
+  MagnifyingGlass,
   Check,
   Plus,
-  Loader2,
-} from 'lucide-react'
+  Tray,
+  File as FileIcon,
+  Garage,
+} from '@phosphor-icons/react'
+import { Button, Chip, INPUT } from '@components/Dashboard/Shared/DashKit/DashKit'
+import MediaPreview from '@components/Dashboard/Library/MediaPreview'
 import React from 'react'
 import toast from 'react-hot-toast'
 import useSWR from 'swr'
 import { useTranslation } from 'react-i18next'
 import { useLHAnalytics, AnalyticsEvent } from '@services/analytics'
 
-export type TabKey = 'courses' | 'podcasts' | 'communities' | 'boards' | 'playgrounds'
+export type TabKey = 'courses' | 'podcasts' | 'communities' | 'boards' | 'playgrounds' | 'media'
 
 // Singular resource kind stored on a resource activity's content.resource_type,
 // used by the student renderer to build the correct resource route.
-export type ResourceKind = 'course' | 'podcast' | 'community' | 'board' | 'playground'
+export type ResourceKind = 'course' | 'podcast' | 'community' | 'board' | 'playground' | 'media'
 
 export const TAB_META: Record<
   TabKey,
   { feature: string; icon: any; uuidKey: string; kind: ResourceKind }
 > = {
-  courses: { feature: 'courses', icon: BookCopy, uuidKey: 'course_uuid', kind: 'course' },
-  podcasts: { feature: 'podcasts', icon: Podcast, uuidKey: 'podcast_uuid', kind: 'podcast' },
-  communities: { feature: 'communities', icon: Users, uuidKey: 'community_uuid', kind: 'community' },
-  boards: { feature: 'boards', icon: LayoutGrid, uuidKey: 'board_uuid', kind: 'board' },
-  playgrounds: { feature: 'playgrounds', icon: Gamepad2, uuidKey: 'playground_uuid', kind: 'playground' },
+  courses: { feature: 'courses', icon: Books, uuidKey: 'course_uuid', kind: 'course' },
+  media: { feature: 'library', icon: FileIcon, uuidKey: 'media_uuid', kind: 'media' },
+  podcasts: { feature: 'podcasts', icon: MicrophoneStage, uuidKey: 'podcast_uuid', kind: 'podcast' },
+  communities: { feature: 'communities', icon: Garage, uuidKey: 'community_uuid', kind: 'community' },
+  boards: { feature: 'boards', icon: SquaresFour, uuidKey: 'board_uuid', kind: 'board' },
+  playgrounds: { feature: 'playgrounds', icon: Lightning, uuidKey: 'playground_uuid', kind: 'playground' },
 }
 
 export function endpointFor(tab: TabKey, orgslug: string, org_id: any): string {
@@ -43,6 +47,8 @@ export function endpointFor(tab: TabKey, orgslug: string, org_id: any): string {
     case 'courses':
       // include_unpublished so drafts show too (this is an admin/editor context).
       return `${getAPIUrl()}courses/org_slug/${orgslug}/page/1/limit/100?include_unpublished=true`
+    case 'media':
+      return `${getAPIUrl()}media/org/${org_id}/page/1/limit/100`
     case 'podcasts':
       return `${getAPIUrl()}podcasts/org_slug/${orgslug}/page/1/limit/100`
     case 'communities':
@@ -58,6 +64,8 @@ export type SelectedResource = {
   resource_uuid: string
   resource_type: ResourceKind
   name?: string
+  /** The full row, so callers can cache display metadata without a refetch. */
+  resource?: any
 }
 
 type ResourceListProps = {
@@ -129,78 +137,117 @@ function ResourceList({
       resource_uuid: item[uuidKey],
       resource_type: TAB_META[tab].kind,
       name: item.name,
+      resource: item,
     })
   }
 
   return (
-    <div>
-      <div className="relative mb-3">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-4 h-4" />
+    <div className="flex flex-col gap-3">
+      <div className="relative">
+        <MagnifyingGlass size={15} className="absolute start-3 top-1/2 -translate-y-1/2 text-neutral-400" />
         <input
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder={t('library.search')}
-          className="w-full pl-10 pr-3 py-2 bg-white nice-shadow rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-black/10 border-0"
+          placeholder={t('library.dash.search_resources', { type: t(`library.tabs.${tab}`).toLowerCase() })}
+          className={`${INPUT} ps-9`}
         />
       </div>
 
       {isLoading ? (
-        <div className="py-10 flex justify-center text-gray-400">
-          <Loader2 className="w-6 h-6 animate-spin" />
+        <div className="rounded-xl ring-1 ring-inset ring-neutral-200 divide-y divide-neutral-100 animate-pulse">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="flex items-center gap-3 px-3.5 py-3">
+              <div className="w-7 h-7 rounded-lg bg-neutral-100" />
+              <div className="h-3.5 flex-1 max-w-[50%] rounded bg-neutral-100" />
+              <div className="h-7 w-14 rounded-md bg-neutral-100" />
+            </div>
+          ))}
         </div>
       ) : filtered.length === 0 ? (
-        <div className="py-10 text-center text-sm text-gray-400">{t('library.no_resources')}</div>
-      ) : (
-        <div className="flex flex-col gap-1.5 max-h-[400px] overflow-y-auto">
+        <div className="flex flex-col items-center gap-2 py-10 text-center rounded-xl ring-1 ring-inset ring-neutral-200">
+          <span className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-400 flex items-center justify-center">
+            <Tray size={18} />
+          </span>
+          <p className="text-sm text-neutral-500">{query.trim() ? t('library.no_results') : t('library.no_resources')}</p>
+        </div>
+      ) : tab === 'media' ? (
+        // Files need to be recognisable, so media gets thumbnails instead of rows.
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 max-h-[400px] overflow-y-auto p-0.5 pe-1">
           {filtered.map((item) => {
             const uuid = item[uuidKey]
             const isAdded = added.has(uuid)
             const isSelected = mode === 'select' && selectedUuid === uuid
             return (
-              <div
+              <button
                 key={uuid}
-                className={`flex items-center justify-between px-3 py-2.5 rounded-lg border transition-colors ${
-                  isSelected ? 'border-black bg-gray-50' : 'border-gray-100 hover:bg-gray-50'
+                type="button"
+                onClick={() => (mode === 'add' ? handleAdd(uuid) : handleSelect(item))}
+                disabled={pending === uuid}
+                aria-pressed={isSelected || isAdded}
+                className={`group text-start rounded-xl overflow-hidden bg-white transition-shadow disabled:opacity-50 ${
+                  isSelected || isAdded ? 'ring-2 ring-neutral-900' : 'ring-1 ring-neutral-200 hover:ring-neutral-300'
                 }`}
               >
-                <span className="text-sm font-medium text-gray-800 truncate pr-3">{item.name}</span>
-                {mode === 'add' ? (
-                  isAdded ? (
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-green-600">
-                      <Check className="w-4 h-4" /> {t('library.added')}
-                    </span>
+                <MediaPreview resource={item} resourceUuid={uuid} />
+                <div className="p-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-neutral-800 truncate">{item.name}</span>
+                  {isAdded || isSelected ? (
+                    <Check size={14} weight="bold" className="text-emerald-600 shrink-0" />
                   ) : (
-                    <button
-                      onClick={() => handleAdd(uuid)}
-                      disabled={pending === uuid}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-black px-3 py-1.5 text-xs font-semibold text-white nice-shadow hover:bg-neutral-800 transition-colors disabled:opacity-50"
-                    >
-                      {pending === uuid ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Plus className="w-3.5 h-3.5" />
-                      )}
-                      {t('library.add')}
-                    </button>
-                  )
-                ) : (
-                  <button
-                    onClick={() => handleSelect(item)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold nice-shadow transition-colors ${
-                      isSelected
-                        ? 'bg-green-600 text-white'
-                        : 'bg-black text-white hover:bg-neutral-800'
-                    }`}
-                  >
-                    {isSelected ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-                    {isSelected ? t('library.added') : t('library.add')}
-                  </button>
+                    <Plus size={14} className="text-neutral-400 shrink-0" />
+                  )}
+                </div>
+                {item.public === false && (
+                  <p className="px-2 pb-2 text-[10px] text-amber-600 leading-tight">{t('library.private_media_warning')}</p>
                 )}
-              </div>
+              </button>
             )
           })}
         </div>
+      ) : (
+        <ul className="rounded-xl ring-1 ring-inset ring-neutral-200 divide-y divide-neutral-100 max-h-[400px] overflow-y-auto">
+          {filtered.map((item) => {
+            const uuid = item[uuidKey]
+            const isAdded = added.has(uuid)
+            const isSelected = mode === 'select' && selectedUuid === uuid
+            const Icon = TAB_META[tab].icon
+            return (
+              <li
+                key={uuid}
+                className={`flex items-center gap-3 px-3.5 py-2.5 transition-colors ${isSelected ? 'bg-neutral-50' : 'hover:bg-neutral-50/70'}`}
+              >
+                <span className="w-7 h-7 rounded-lg bg-neutral-100 text-neutral-500 flex items-center justify-center shrink-0">
+                  <Icon size={15} />
+                </span>
+                <span className="text-sm font-medium text-neutral-800 truncate flex-1 min-w-0" dir="auto">
+                  {item.name}
+                </span>
+                {mode === 'add' ? (
+                  isAdded ? (
+                    <Chip tone="emerald" icon={<Check size={12} weight="bold" />}>{t('library.added')}</Chip>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => handleAdd(uuid)}
+                      loading={pending === uuid}
+                      icon={<Plus size={12} />}
+                    >
+                      {t('library.add')}
+                    </Button>
+                  )
+                ) : isSelected ? (
+                  <Chip tone="emerald" icon={<Check size={12} weight="bold" />}>{t('library.added')}</Chip>
+                ) : (
+                  <Button size="sm" variant="secondary" onClick={() => handleSelect(item)} icon={<Plus size={12} />}>
+                    {t('library.add')}
+                  </Button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
       )}
     </div>
   )
@@ -235,18 +282,20 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`flex items-center gap-1.5 px-3 py-2 text-sm font-medium border-b-2 transition-colors -mb-px ${
+      role="tab"
+      aria-selected={active}
+      className={`flex items-center gap-1.5 px-1 py-2.5 text-sm font-semibold border-b-2 transition-colors -mb-px whitespace-nowrap ${
         active
-          ? 'border-black text-gray-900'
-          : 'border-transparent text-gray-400 hover:text-gray-600'
+          ? 'border-neutral-900 text-neutral-900'
+          : 'border-transparent text-neutral-500 hover:text-neutral-800'
       }`}
     >
-      <Icon className="w-4 h-4" />
+      <Icon size={15} />
       {t(`library.tabs.${tab}`)}
       {count !== undefined && (
         <span
-          className={`ml-1 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[11px] font-semibold ${
-            active ? 'bg-black text-white' : 'bg-gray-100 text-gray-500'
+          className={`ms-0.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[11px] font-semibold tabular-nums ${
+            active ? 'bg-neutral-900 text-white' : 'bg-neutral-100 text-neutral-500'
           }`}
         >
           {count}
@@ -256,9 +305,16 @@ function TabButton({
   )
 }
 
+// The library "add content" flow places existing resources into a folder, and
+// media already lives in the library, so offering it there would just file the
+// same asset twice. Callers that want media (the Library block) opt in.
+const DEFAULT_TABS: TabKey[] = ['courses', 'podcasts', 'communities', 'boards', 'playgrounds']
+
 type ResourcePickerProps = {
   orgslug: string
   mode: 'add' | 'select'
+  /** Which tabs to offer; defaults to every resource type except media. */
+  tabs?: TabKey[]
   // add mode
   folderUuid?: string
   onChanged?: () => void
@@ -270,6 +326,7 @@ type ResourcePickerProps = {
 function ResourcePicker({
   orgslug,
   mode,
+  tabs = DEFAULT_TABS,
   folderUuid,
   onChanged,
   onSelect,
@@ -277,7 +334,7 @@ function ResourcePicker({
 }: ResourcePickerProps) {
   const org = useOrg() as any
 
-  const enabledTabs = (Object.keys(TAB_META) as TabKey[]).filter((tab) => {
+  const enabledTabs = tabs.filter((tab) => {
     const feature = TAB_META[tab].feature
     return org?.config?.config?.resolved_features?.[feature]?.enabled ?? true
   })
@@ -286,7 +343,7 @@ function ResourcePicker({
 
   return (
     <div>
-      <div className="flex gap-1 mb-4 border-b border-gray-100 overflow-x-auto">
+      <div role="tablist" className="flex gap-4 mb-4 border-b border-neutral-100 overflow-x-auto scrollbar-hide">
         {enabledTabs.map((tab) => (
           <TabButton
             key={tab}

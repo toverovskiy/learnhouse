@@ -34,6 +34,19 @@ async def client(app):
         yield c
 
 
+@pytest.fixture(autouse=True)
+def ee_mode():
+    """Run this module against the self-hosted-EE baseline.
+
+    The credit mutators are backoffice-only and therefore Enterprise-only. The
+    suite pins 'oss' globally (see conftest), which would 403 them before any
+    of the behaviour under test runs. Tests that specifically want OSS patch
+    the same target again; the inner patch wins.
+    """
+    with patch("src.core.deployment_mode.get_deployment_mode", return_value="ee"):
+        yield
+
+
 class TestAICreditsRouter:
     async def test_org_member_and_admin_wrappers(self, db, org):
         with patch(
@@ -117,9 +130,9 @@ class TestAICreditsRouter:
         assert "not scoped" in response.json()["detail"]
 
     async def test_add_org_ai_credits_success_and_validation(self, client, org):
-        # Adding "purchased" credits has no payment check, so it is superadmin-only.
+        # Adding "purchased" credits has no payment check, so it is backoffice-only.
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=True,
         ), patch(
@@ -135,7 +148,7 @@ class TestAICreditsRouter:
         assert response.json()["new_purchased_total"] == 250
 
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=True,
         ):
@@ -152,9 +165,9 @@ class TestAICreditsRouter:
         )
         assert response.status_code == 404
 
-        # A mere org admin (non-superadmin) must be rejected.
+        # A mere org admin (non-backoffice staff member) must be rejected.
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=False,
         ):
@@ -166,7 +179,7 @@ class TestAICreditsRouter:
 
     async def test_reset_org_ai_credits_success_and_forbidden(self, client, org):
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=True,
         ), patch("src.routers.orgs.ai_credits.reset_ai_credits_usage") as reset_mock:
@@ -175,9 +188,9 @@ class TestAICreditsRouter:
         assert response.status_code == 200
         reset_mock.assert_called_once_with(org.id)
 
-        # A mere org admin (non-superadmin) must be rejected.
+        # A mere org admin (non-backoffice staff member) must be rejected.
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=False,
         ):
@@ -188,9 +201,9 @@ class TestAICreditsRouter:
         response = await client.post("/api/v1/orgs/9999/ai-credits/reset")
         assert response.status_code == 404
 
-    async def test_set_org_ai_credits_superadmin_and_errors(self, client, org):
+    async def test_set_org_ai_credits_backoffice_and_errors(self, client, org):
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=True,
         ), patch(
@@ -206,7 +219,7 @@ class TestAICreditsRouter:
         assert response.json()["purchased_total"] == 500
 
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=False,
         ):
@@ -223,7 +236,7 @@ class TestAICreditsRouter:
         assert response.status_code == 404
 
         with patch(
-            "src.routers.orgs.ai_credits.is_user_superadmin",
+            "src.routers.orgs.ai_credits.is_user_backoffice_staff",
             new_callable=AsyncMock,
             return_value=True,
         ):
@@ -232,3 +245,87 @@ class TestAICreditsRouter:
                 json={"amount": -1},
             )
         assert response.status_code == 400
+
+
+class TestAICreditsQueryCount:
+    async def test_org_config_is_loaded_once_per_request(self, client, db, org, engine):
+        """The MFA gate, the auth-policy gate and the summary all read the org
+        config; they must share one SELECT instead of issuing one each."""
+        from sqlalchemy import event
+
+        from src.db.organization_config import OrganizationConfig
+
+        db.add(OrganizationConfig(org_id=org.id, config={"config_version": "1.0"}))
+        await db.commit()
+        db.expunge_all()
+
+        statements = []
+
+        def _record(conn, cursor, statement, params, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _record)
+        try:
+            with patch("src.security.features_utils.usage._get_redis_client") as redis:
+                redis.return_value.mget.return_value = (None, None)
+                redis.return_value.get.return_value = None
+                resp = await client.get(f"/api/v1/orgs/{org.id}/ai-credits")
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _record)
+
+        assert resp.status_code == 200, resp.text
+        config_selects = [s for s in statements if "FROM organizationconfig" in s]
+        assert len(config_selects) == 1
+
+
+class TestAICreditsOSSGate:
+    """The credit mutators are Enterprise-only; the read endpoint is not."""
+
+    async def test_mutators_403_in_oss(self, client, org):
+        with patch("src.core.deployment_mode.get_deployment_mode", return_value="oss"):
+            for path, payload in (
+                (f"/api/v1/orgs/{org.id}/ai-credits/add", {"amount": 10}),
+                (f"/api/v1/orgs/{org.id}/ai-credits/reset", {}),
+                (f"/api/v1/orgs/{org.id}/ai-credits/set", {"amount": 10}),
+            ):
+                response = await client.post(path, json=payload)
+                assert response.status_code == 403, path
+                assert response.json()["detail"]["error"] == "ee_required", path
+
+    async def test_get_still_works_in_oss(self, client, org):
+        # Regression guard: three non-admin billing and usage surfaces read
+        # this endpoint. Gating it would break org billing in every mode.
+        with patch("src.core.deployment_mode.get_deployment_mode", return_value="oss"), patch(
+            "src.routers.orgs.ai_credits.verify_user_is_org_member",
+            new_callable=AsyncMock,
+            return_value=True,
+        ), patch(
+            "src.routers.orgs.ai_credits.get_ai_credits_summary",
+            return_value={
+                "plan": "free",
+                "base_credits": 100,
+                "purchased_credits": 0,
+                "total_credits": 100,
+                "used_credits": 0,
+                "remaining_credits": 100,
+                "mode": "v1",
+            },
+        ):
+            response = await client.get(f"/api/v1/orgs/{org.id}/ai-credits")
+        assert response.status_code == 200
+        assert response.json()["remaining_credits"] == 100
+
+
+async def test_mutators_apply_the_ee_platform_role(client, org):
+    """On EE a backoffice staff member whose platform role lacks orgs.plan is refused."""
+    from types import SimpleNamespace
+
+    hooks = SimpleNamespace(platform_permission_denied=AsyncMock(return_value=True))
+    with patch("src.routers.orgs.ai_credits.is_user_backoffice_staff", new_callable=AsyncMock, return_value=True), \
+            patch("src.core.ee_hooks.get_ee_hooks", return_value=hooks):
+        for path, body in (("add", {"amount": 5}), ("set", {"amount": 5}), ("reset", None)):
+            r = await client.post(f"/api/v1/orgs/{org.id}/ai-credits/{path}", json=body)
+            assert r.status_code == 403
+            assert r.json()["detail"] == "Your platform role can't change AI credits"
+    hooks.platform_permission_denied.assert_awaited()
+    assert hooks.platform_permission_denied.await_args.args[2] == "orgs.plan"

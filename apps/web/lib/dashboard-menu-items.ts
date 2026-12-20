@@ -5,14 +5,18 @@ import {
   Users,
   CurrencyCircleDollar,
   Buildings,
-  ChatsCircle,
   ChalkboardSimple,
-  Cube,
+  Lightning,
   FolderSimple,
   Headphones,
+  VideoCamera,
   ChartBar,
   Code,
+  Circuitry,
+  Garage,
+  Newspaper,
 } from '@phosphor-icons/react'
+import { isOrgAnalyticsAvailable } from '@ee/components/Analytics/availability'
 
 export interface DashboardMenuItem {
   id: string
@@ -23,6 +27,8 @@ export interface DashboardMenuItem {
   featureKey?: string
   /** If true, the feature defaults to disabled (must be explicitly enabled). */
   defaultDisabled?: boolean
+  /** Hides the item when it returns false (e.g. Enterprise-only pages). */
+  available?: () => boolean
 }
 
 export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
@@ -45,6 +51,13 @@ export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
     labelKey: 'common.assignments',
   },
   {
+    id: 'paths',
+    href: '/dash/paths',
+    icon: Circuitry,
+    labelKey: 'paths.title',
+    featureKey: 'paths',
+  },
+  {
     id: 'library',
     href: '/dash/library',
     icon: FolderSimple,
@@ -54,7 +67,7 @@ export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
   {
     id: 'communities',
     href: '/dash/communities',
-    icon: ChatsCircle,
+    icon: Garage,
     labelKey: 'communities.title',
     featureKey: 'communities',
   },
@@ -64,6 +77,20 @@ export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
     icon: Headphones,
     labelKey: 'podcasts.podcasts',
     featureKey: 'podcasts',
+  },
+  {
+    id: 'live_sessions',
+    href: '/dash/live-sessions',
+    icon: VideoCamera,
+    labelKey: 'live_sessions.title',
+    featureKey: 'live_sessions',
+  },
+  {
+    id: 'newsletter',
+    href: '/dash/newsletter/overview',
+    icon: Newspaper,
+    labelKey: 'newsletter.common.title',
+    featureKey: 'newsletter',
   },
   {
     id: 'boards',
@@ -76,7 +103,7 @@ export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
   {
     id: 'playgrounds',
     href: '/dash/playgrounds',
-    icon: Cube,
+    icon: Lightning,
     labelKey: 'common.playgrounds',
     featureKey: 'playgrounds',
     defaultDisabled: true,
@@ -96,7 +123,7 @@ export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
   },
   {
     id: 'organization',
-    href: '/dash/org/settings/general',
+    href: '/dash/org/settings/overview',
     icon: Buildings,
     labelKey: 'common.organization',
   },
@@ -105,10 +132,11 @@ export const DASHBOARD_MENU_ITEMS: DashboardMenuItem[] = [
     href: '/dash/analytics',
     icon: ChartBar,
     labelKey: 'common.analytics',
+    available: isOrgAnalyticsAvailable,
   },
   {
     id: 'developers',
-    href: '/dash/developers/api',
+    href: '/dash/developers',
     icon: Code,
     labelKey: 'dashboard.developers.breadcrumb',
   },

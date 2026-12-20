@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core'
-import { ReactNodeViewRenderer } from '@tiptap/react'
+import { lhNodeView } from '@components/Objects/Editor/core/nodeView'
 import dynamic from 'next/dynamic'
+import { EMBED_EXTRA_ATTRS } from '../../Blocks/schema/blockAttrs'
 
 const EmbedObjectsComponent = dynamic(() => import('./EmbedObjectsComponent'), {
   ssr: false,
@@ -27,12 +28,17 @@ export default Node.create({
       embedHeight: {
         default: 300,
       },
+      embedAspectRatio: {
+        default: null,
+      },
       embedWidth: {
         default: '100%',
       },
       alignment: {
         default: 'left',
       },
+      // Added by the blocks redesign; optional, defaults keep old content as-is.
+      ...EMBED_EXTRA_ATTRS,
     }
   },
 
@@ -49,7 +55,7 @@ export default Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(EmbedObjectsComponent as any)
+    return lhNodeView(EmbedObjectsComponent as any)
   },
   
 })

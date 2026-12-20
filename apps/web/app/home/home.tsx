@@ -1,17 +1,21 @@
 'use client'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
-import { canManageOrgFromSession } from '@components/Hooks/useAdminStatus'
+import { canManageOrgFromSession, seesPlatformHubFromSession } from '@components/Hooks/useAdminStatus'
 import { useLHAnalytics } from '@services/analytics/useLHAnalytics'
 import { AnalyticsEvent } from '@services/analytics/events'
+import DemoEntryCard from '@ee/components/Demo/DemoEntryCard'
 import UserAvatar from '@components/Objects/UserAvatar'
 import { getAPIUrl, getUriWithOrg, getLEARNHOUSE_PLATFORM_URL_VAL } from '@services/config/config'
 import { apiFetch } from '@services/utils/ts/requests'
 import { signOut } from '@components/Contexts/AuthContext'
-import { getOrgLogoMediaDirectory } from '@services/media/media'
-import { deleteOrganizationFromBackend, leaveOrg } from '@services/organizations/orgs'
-import { ChevronRight, Languages, Check, LogOut, Settings, TentTree, LogIn, Plus, MoreVertical, CreditCard, Trash2, AlertTriangle } from 'lucide-react'
+import OrgSquareLogo from '@components/Objects/Org/OrgSquareLogo'
+import { deleteOrganization, leaveOrg } from '@services/organizations/orgs'
+import { ChevronRight, Languages, Check, LogOut, Settings, LogIn, Plus, MoreVertical, CreditCard, Trash2, AlertTriangle, LayoutDashboard, UserPlus } from 'lucide-react'
+import PendingInvites from '@components/Onboarding/PendingInvites'
+import { daysUntil } from '@/lib/onboarding'
+import { getHubSummary, onboardingKeys, type HubOrg } from '@services/onboarding/onboarding'
 import Link from 'next/link'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useSyncExternalStore } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRouter } from 'next/navigation'
 import { useTranslation } from 'react-i18next'
@@ -39,6 +43,8 @@ import {
 } from '@components/ui/dialog'
 import { AVAILABLE_LANGUAGES } from '@/lib/languages'
 
+const noSubscription = () => () => {}
+
 function HomeClient() {
   const { t, i18n } = useTranslation()
   const session = useLHSession() as any
@@ -46,7 +52,10 @@ function HomeClient() {
   const access_token = session?.data?.tokens?.access_token
   const isAuthenticated = session?.status === 'authenticated'
   const isLoading = session?.status === 'loading'
-  const platformUrl = getLEARNHOUSE_PLATFORM_URL_VAL()
+  // The platform URL is runtime config the browser reads; this page is
+  // prerendered without it. Read it through useSyncExternalStore so hydration
+  // matches the server HTML, then the link appears.
+  const platformUrl = useSyncExternalStore(noSubscription, getLEARNHOUSE_PLATFORM_URL_VAL, () => '')
 
   const { data: orgs, isLoading: orgsLoading } = useQuery({
     queryKey: ['orgs', 'user'],
@@ -61,19 +70,41 @@ function HomeClient() {
     }
   }, [isLoading, isAuthenticated, router])
 
-  // A brand-new (org-less) user has no orgs yet — send them straight to create
+  // Role, plan, status and setup progress per org, plus invitations waiting
+  // for this user. The list renders without it; the chips appear when it lands.
+  const { data: hub, isFetched: hubFetched } = useQuery({
+    queryKey: onboardingKeys.hub(),
+    queryFn: () => getHubSummary(access_token),
+    enabled: isAuthenticated && !!access_token,
+    staleTime: 30_000,
+  })
+  const hubById = new Map<number, HubOrg>((hub?.orgs ?? []).map((o) => [o.org_id, o]))
+  const invites = hub?.invites ?? []
+
+  // The hub is for people who run a LearnHouse (and prospects who only tried
+  // the demo). Someone who only joined schools as a member gets a plain list of
+  // them: no demo, and creating an organization is a quiet link.
+  // Right after sign-in the session can carry `roles: []` until the full
+  // session lands; not knowing yet keeps the full hub.
+  const roles: any[] = session?.data?.roles || []
+  const managesAnyOrg = roles.length === 0 || seesPlatformHubFromSession(session)
+  // A user with no organization is sent to /new; show the skeleton meanwhile.
+  // ...unless invitations are waiting: joining one is the shorter path.
+  const leaving = isAuthenticated && Array.isArray(orgs) && orgs.length === 0 && hubFetched && invites.length === 0
+
+  // A brand-new (org-less) user has no orgs yet, so send them straight to create
   // their first org rather than a confusing empty hub. Mirrors the platform's
   // post-signup onboarding hop.
   useEffect(() => {
-    if (isAuthenticated && Array.isArray(orgs) && orgs.length === 0) {
+    if (leaving) {
       router.replace('/new')
     }
-  }, [isAuthenticated, orgs, router])
+  }, [leaving, router])
 
   return (
     <div className="fixed inset-0 z-[100] bg-white overflow-y-auto">
       <div className="relative min-h-screen">
-        {/* Blueprint grid — fades in from bottom */}
+        {/* Blueprint grid: fades in from bottom */}
         <div
           className="absolute inset-0 pointer-events-none z-0"
           style={{
@@ -179,9 +210,11 @@ function HomeClient() {
               </div>
             )}
 
+            {isAuthenticated && <PendingInvites invites={invites} unverified={hub?.email_verified === false} className="mb-4" />}
+
             {/* Org list */}
             <div className="w-full space-y-2.5">
-              {(isLoading || (isAuthenticated && orgsLoading)) && (
+              {(isLoading || (isAuthenticated && orgsLoading) || leaving) && (
                 <>
                   {[0, 1, 2].map((i) => (
                     <div
@@ -202,29 +235,37 @@ function HomeClient() {
                 </Link>
               )}
 
-              {isAuthenticated && orgs && orgs.length === 0 && (
-                <div className="flex flex-col items-center justify-center py-14 px-6 bg-white rounded-2xl nice-shadow">
-                  <TentTree className="text-black/10" size={64} />
-                  <p className="mt-4 text-sm font-semibold text-black/50 text-center">
-                    {t('common.no_orgs_message')}
-                  </p>
-                </div>
-              )}
 
               {isAuthenticated &&
                 orgs &&
+                !leaving &&
                 orgs.map((org: any) => (
-                  <OrgRow key={org.id ?? org.slug} org={org} access_token={access_token} />
+                  <OrgRow key={org.id ?? org.slug} org={org} access_token={access_token} info={hubById.get(org.id)} />
                 ))}
 
-              {/* Create organization — prominent entry into the hub */}
-              {isAuthenticated && orgs && (
+              {/* Create organization: prominent entry into the hub */}
+              {isAuthenticated && orgs && managesAnyOrg && !leaving && (
                 <Link
                   href="/new"
                   className="w-full flex items-center justify-center gap-2 px-5 py-3.5 bg-gray-900 text-white rounded-2xl font-semibold text-sm nice-shadow hover:bg-gray-800 transition-colors"
                 >
                   <Plus size={16} />
                   {t('common.create_organization', { defaultValue: 'Create organization' })}
+                </Link>
+              )}
+
+              {/* Renders nothing when this instance has no demo. */}
+              {isAuthenticated && managesAnyOrg && <DemoEntryCard className="mt-1" />}
+
+              {/* Members can still start their own, without it competing with
+                  the schools they came for. */}
+              {isAuthenticated && orgs && !managesAnyOrg && !leaving && (
+                <Link
+                  href="/new"
+                  className="w-full flex items-center justify-center gap-1.5 pt-3 text-xs font-medium text-black/35 hover:text-black/70 transition-colors"
+                >
+                  <Plus size={13} />
+                  {t('common.start_your_own_organization', { defaultValue: 'Start your own organization' })}
                 </Link>
               )}
             </div>
@@ -254,12 +295,36 @@ function HomeClient() {
   )
 }
 
-function OrgRow({ org, access_token }: { org: any; access_token: string }) {
+/** Role, plan, status and setup progress. Kept off the card (it read as
+ *  noise) and shown at the top of the org's menu instead. */
+function OrgDetails({ org, info }: { org: any; info?: HubOrg }) {
+  const { t } = useTranslation()
+  if (!info) return null
+  const left = daysUntil(info.poc_ends_at)
+  const parts: string[] = [t(`onb2.hub.roles.${info.role}`)]
+  if (info.plan && !org.is_demo) parts.push(t(`billing.catalog.names.${info.plan.replace('-', '_')}`))
+  if (info.status === 'poc') {
+    parts.push(left != null ? t('onb2.hub.poc_left', { count: left }) : t('dashboard.organization.plan_usage.status.poc'))
+  } else if (info.status === 'trial') {
+    parts.push(t('dashboard.organization.plan_usage.status.trial'))
+  }
+  if (info.setup) parts.push(t('onb2.hub.setup', { done: info.setup.done, total: info.setup.total }))
+  return (
+    <>
+      <DropdownMenuLabel className="text-xs font-normal text-neutral-500" data-testid="org-details">
+        {parts.join(' · ')}
+      </DropdownMenuLabel>
+      <DropdownMenuSeparator />
+    </>
+  )
+}
+
+function OrgRow({ org, access_token, info }: { org: any; access_token: string; info?: HubOrg }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const orgSession = useLHSession() as any
   const { track } = useLHAnalytics('hub')
-  // Only org managers (admins/superadmins) see the billing / Manage-Upgrade entry.
+  // Only org managers (admins/backoffice staff) see the billing / Manage-Upgrade entry.
   const canManageOrg = canManageOrgFromSession(orgSession, org?.id)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [confirmText, setConfirmText] = useState('')
@@ -277,7 +342,7 @@ function OrgRow({ org, access_token }: { org: any; access_token: string }) {
     setError(null)
     track(AnalyticsEvent.OrgDeleteInitiated, { slug: org.slug })
     try {
-      await deleteOrganizationFromBackend(org.id, access_token)
+      await deleteOrganization(org.id, access_token)
       track(AnalyticsEvent.OrgDeleted, { slug: org.slug })
       await queryClient.invalidateQueries({ queryKey: ['orgs', 'user'] })
       setConfirmOpen(false)
@@ -319,33 +384,42 @@ function OrgRow({ org, access_token }: { org: any; access_token: string }) {
         href={getUriWithOrg(org.slug, '/')}
         className="flex items-center flex-1 min-w-0"
       >
-        {org.logo_image ? (
-
-          <img
-            src={getOrgLogoMediaDirectory(org.org_uuid, org.logo_image)}
-            alt={org.name}
-            className="w-11 h-11 rounded-xl object-cover flex-shrink-0 ring-1 ring-inset ring-black/5"
+        <div className="w-11 h-11 rounded-xl bg-white overflow-hidden flex items-center justify-center flex-shrink-0 ring-1 ring-inset ring-black/5">
+          <OrgSquareLogo
+            org={org}
+            fallback={
+              <div className="w-full h-full bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center text-gray-700 font-bold text-lg">
+                {initial}
+              </div>
+            }
           />
-        ) : (
-          <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-gray-100 to-gray-200 flex items-center justify-center text-gray-700 font-bold text-lg flex-shrink-0 ring-1 ring-inset ring-black/5">
-            {initial}
-          </div>
-        )}
+        </div>
 
-        <div className="ml-3 flex-1 min-w-0">
-          <div className="font-semibold text-gray-900 tracking-tight truncate">
-            {org.name}
+        <div className="ms-3 flex-1 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-semibold text-gray-900 tracking-tight truncate">
+              {org.name}
+            </span>
+            {org.is_demo && (
+              // Marks the shared sandbox in a list of the user's real
+              // organizations, so nobody mistakes it for one of theirs.
+              <span className="shrink-0 rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800">
+                {t('demo.badge', { defaultValue: 'Demo' })}
+              </span>
+            )}
           </div>
-          {org.description ? (
-            <p className="text-xs text-black/40 truncate mt-0.5">{org.description}</p>
+          {/* One quiet line. A suspended org says so here, since it blocks
+              everything; the rest (role, plan, setup) lives in the menu. */}
+          {info?.status === 'suspended' ? (
+            <p className="text-xs text-rose-600 truncate mt-0.5">{t('dashboard.organization.plan_usage.status.suspended')}</p>
           ) : (
-            <p className="text-xs text-black/30 truncate mt-0.5">{org.slug}</p>
+            <p className="text-xs text-black/35 truncate mt-0.5">{org.slug}</p>
           )}
         </div>
 
         <ChevronRight
           size={18}
-          className="ml-3 text-black/25 group-hover:text-black/60 group-hover:translate-x-0.5 transition-all flex-shrink-0"
+          className="ms-3 text-black/25 group-hover:text-black/60 group-hover:translate-x-0.5 rtl:group-hover:-translate-x-0.5 transition-all flex-shrink-0"
         />
       </Link>
 
@@ -354,30 +428,51 @@ function OrgRow({ org, access_token }: { org: any; access_token: string }) {
         <DropdownMenuTrigger asChild>
           <button
             aria-label={t('common.org_actions', { defaultValue: 'Organization actions' })}
-            className="ml-1.5 p-2 rounded-lg text-black/30 hover:text-black hover:bg-black/[0.04] transition-colors flex-shrink-0"
+            className="ms-1.5 p-2 rounded-lg text-black/30 hover:text-black hover:bg-black/[0.04] transition-colors flex-shrink-0"
           >
             <MoreVertical size={16} />
           </button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent className="w-52" align="end">
+        <DropdownMenuContent className="w-56" align="end">
+          <OrgDetails org={org} info={info} />
+          {canManageOrg && !org.is_demo && (
+            <>
+              <DropdownMenuItem asChild>
+                <Link href={getUriWithOrg(org.slug, '/dash')} className="flex items-center space-x-2">
+                  <LayoutDashboard size={14} />
+                  <span>{t('onb2.hub.open_dashboard')}</span>
+                </Link>
+              </DropdownMenuItem>
+              <DropdownMenuItem asChild>
+                <Link href={getUriWithOrg(org.slug, '/dash/users/settings/signups')} className="flex items-center space-x-2">
+                  <UserPlus size={14} />
+                  <span>{t('onb2.hub.invite_people')}</span>
+                </Link>
+              </DropdownMenuItem>
+            </>
+          )}
           {canManageOrg && (
             <DropdownMenuItem asChild>
               <Link href={`/billing?org=${org.slug}`} className="flex items-center space-x-2">
                 <CreditCard size={14} />
-                <span>{t('common.manage_upgrade', { defaultValue: 'Manage / Upgrade' })}</span>
+                <span>{t('onb2.hub.plan_billing')}</span>
               </Link>
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem asChild>
-            <Link
-              href={getUriWithOrg(org.slug, '/dash/org/settings/general')}
-              className="flex items-center space-x-2"
-            >
-              <Settings size={14} />
-              <span>{t('common.settings', { defaultValue: 'Settings' })}</span>
-            </Link>
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
+          {canManageOrg && (
+            <>
+              <DropdownMenuItem asChild>
+                <Link
+                  href={getUriWithOrg(org.slug, '/dash/org/settings/overview')}
+                  className="flex items-center space-x-2"
+                >
+                  <Settings size={14} />
+                  <span>{t('common.settings', { defaultValue: 'Settings' })}</span>
+                </Link>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          )}
           {canManageOrg ? (
             // Admins can delete the whole organization.
             <DropdownMenuItem
@@ -456,6 +551,12 @@ function OrgRow({ org, access_token }: { org: any; access_token: string }) {
               className="w-full px-3 py-2 text-sm rounded-xl border border-black/10 bg-white focus:outline-none focus:ring-2 focus:ring-red-500/30 focus:border-red-400 transition-colors"
             />
             {error && <p className="mt-2 text-xs text-red-600">{error}</p>}
+            <p className="mt-3 text-xs text-black/40">
+              {t('onb2.hub.danger_zone_hint')}{' '}
+              <Link href={getUriWithOrg(org.slug, '/dash/org/settings/danger')} className="font-semibold text-black/60 underline underline-offset-2 hover:text-black">
+                {t('onb2.hub.danger_zone')}
+              </Link>
+            </p>
           </div>
 
           <DialogFooter className="mt-5 gap-2">

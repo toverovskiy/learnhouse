@@ -15,7 +15,6 @@ for _stream in (sys.stdout, sys.stderr):
 
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 import typer
 from config.config import get_learnhouse_config
@@ -27,19 +26,68 @@ from src.services.setup.setup import (
     install_default_elements,
 )
 
+from src.core.db_driver import async_connect_args, async_database_url
+from src.core.migrations import ensure_schema, sync_database_url
+
 cli = typer.Typer()
 
+# Converter for courses exported from other LMSes (no database access needed)
+from src.services.courses.lms_import.cli import app as lms_import_cli
 
-def _to_async_url(url: str) -> str:
-    if "+asyncpg" in url:
-        return url
-    if url.startswith("postgresql://"):
-        return url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return url
+cli.add_typer(lms_import_cli, name="lms-import")
+
+# Commands that ship with the Enterprise Edition. Adds nothing without it.
+from src.core.ee_hooks import register_ee_cli
+
+register_ee_cli(cli)
 
 
-def _to_sync_url(url: str) -> str:
-    return url.replace("+asyncpg", "")
+def _async_engine(url: str):
+    """An engine for a CLI command, on the driver LEARNHOUSE_DB_DRIVER picks,
+    with the same pooler-safe connect args as the API."""
+    return create_async_engine(
+        async_database_url(url), echo=False, pool_pre_ping=True, connect_args=async_connect_args()
+    )
+
+
+@cli.command()
+def migrate(
+    status: Annotated[bool, typer.Option("--status", help="Only show the database and code revisions")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="Fail if the models needed schema the migrations didn't provide (CI)")] = False,
+):
+    """Bring the database schema to this version of LearnHouse.
+
+    The API does this on startup unless LEARNHOUSE_AUTO_MIGRATE=false; run it
+    yourself to migrate ahead of a deploy (the Kubernetes chart does) or to
+    check where a database stands.
+    """
+    from src.core.migrations import SchemaMigrationError, current_revisions, head_revisions, sync_database_url
+
+    if status:
+        engine = create_engine(sync_database_url())
+        try:
+            with engine.connect() as connection:
+                current = current_revisions(connection)
+        finally:
+            engine.dispose()
+        heads = head_revisions()
+        print(f"database: {', '.join(current) or 'not stamped'}")
+        print(f"code:     {', '.join(heads)}")
+        raise typer.Exit(code=0 if current == heads else 1)
+
+    try:
+        report = ensure_schema()
+    except SchemaMigrationError as exc:
+        print(f"Migration failed: {exc}")
+        raise typer.Exit(code=1)
+    print(report.summary())
+    for item in report.reconciled:
+        print(f"  added {item}")
+    for item in report.skipped:
+        print(f"  differs {item}")
+    if strict and report.state == "stamped" and (report.reconciled or report.skipped):
+        print("The models and the migrations disagree: add a migration for the changes above.")
+        raise typer.Exit(code=1)
 
 
 @cli.command()
@@ -48,7 +96,7 @@ def install(
 ):
     """Install LearnHouse: schema, default elements, organization, and admin user.
 
-    Typer entry point — uses asyncio.run because no loop is running yet.
+    Typer entry point; uses asyncio.run because no loop is running yet.
     Programmatic async callers (FastAPI lifespan, etc.) should await
     `_install_async` directly to keep the SQLAlchemy greenlet context.
     """
@@ -59,19 +107,16 @@ async def _install_async(short: bool) -> None:
     learnhouse_config = get_learnhouse_config()
     sql_url = learnhouse_config.database_config.sql_connection_string  # type: ignore
 
-    # Schema DDL runs on a sync engine (SQLModel.metadata.create_all is sync).
-    sync_engine = create_engine(_to_sync_url(sql_url), echo=False, pool_pre_ping=True)
-    SQLModel.metadata.create_all(sync_engine)
-    sync_engine.dispose()
+    # Same schema step the API runs on startup: creates and stamps a new
+    # database, migrates an existing one.
+    ensure_schema(sync_database_url(sql_url))
 
     # The install_* coroutines use sqlmodel.ext.asyncio.session.AsyncSession.
     # expire_on_commit=False keeps already-loaded attributes accessible after
-    # each commit — without it, `UserRead.model_validate(user)` inside
+    # each commit; without it, `UserRead.model_validate(user)` inside
     # `install_create_organization_user` triggers async refresh outside the
     # session's greenlet context and raises MissingGreenlet.
-    async_engine = create_async_engine(
-        _to_async_url(sql_url), echo=False, pool_pre_ping=True
-    )
+    async_engine = _async_engine(sql_url)
 
     try:
         async with AsyncSession(
@@ -84,7 +129,7 @@ async def _install_async(short: bool) -> None:
                 print("Default elements installed ✅")
 
                 # Honor LEARNHOUSE_INITIAL_ORG_NAME / LEARNHOUSE_INITIAL_ORG_SLUG when
-                # the CLI passes them — falls back to "Default Organization" / "default"
+                # the CLI passes them; falls back to "Default Organization" / "default"
                 # so existing standalone deployments still work unchanged.
                 org_name = os.environ.get("LEARNHOUSE_INITIAL_ORG_NAME", "Default Organization")
                 org_slug = os.environ.get("LEARNHOUSE_INITIAL_ORG_SLUG", "default").lower()
@@ -121,7 +166,7 @@ async def _install_async(short: bool) -> None:
                     username="admin", email=email, password=password
                 )
                 await install_create_organization_user(
-                    user, org_slug, db_session, is_superadmin=True
+                    user, org_slug, db_session, is_backoffice_staff=True
                 )
                 print("Default organization user created ✅")
 
@@ -165,7 +210,7 @@ async def _install_async(short: bool) -> None:
                 password = typer.prompt("What's the password for the user?", hide_input=True)
                 user = UserCreate(username=username, email=email, password=password)
                 await install_create_organization_user(
-                    user, slug, db_session, is_superadmin=True
+                    user, slug, db_session, is_backoffice_staff=True
                 )
                 print(username + " user created ✅")
 
@@ -191,7 +236,7 @@ def backfill_faststart(
 
     Streams the first 2MB of each MP4 to detect whether it is already faststart;
     only non-faststart files are downloaded in full, remuxed with ffmpeg
-    (-c copy, lossless), and re-uploaded. Safe to re-run — faststart files are
+    (-c copy, lossless), and re-uploaded. Safe to re-run; faststart files are
     skipped.
     """
     import tempfile
@@ -245,7 +290,7 @@ def backfill_faststart(
                     skipped += 1
                     continue
 
-                # This file needs work — counts toward the --limit budget whether
+                # This file needs work; it counts toward the --limit budget whether
                 # or not the remux ultimately succeeds (bounds real download/CPU).
                 attempted += 1
                 print(f"  → needs faststart: {key} ({obj['Size'] / 1e6:.0f} MB)")
@@ -291,7 +336,7 @@ def transcode_backfill(
 ):
     """Queue existing not-yet-ready hosted videos for HLS transcoding.
 
-    Default: enqueue them to Redis — the running API's in-app background consumer
+    Default: enqueue them to Redis; the running API's in-app background consumer
     transcodes them (no worker process needed); returns immediately. Use --inline
     to transcode synchronously here (e.g. a one-off box with ffmpeg + creds)."""
     from src.services.utils.hls_jobs import backfill, enqueue_pending
@@ -308,6 +353,294 @@ def transcode_backfill(
             f"enqueued={result.get('enqueued', 0)} "
             f"(the API's in-app consumer will transcode them)"
         )
+
+
+@cli.command()
+def backfill(
+    only: Annotated[str, typer.Option(help="Comma-separated jobs to run (default: all)")] = "",
+):
+    """Run every content backfill now: HLS transcodes, the AI search index and
+    video chapters. The API also runs this on its own every two days
+    (LEARNHOUSE_BACKFILL_INTERVAL_HOURS)."""
+    from src.services.backfill.jobs import JOBS, run_all
+
+    names = [n.strip() for n in only.split(",") if n.strip()]
+    unknown = sorted(set(names) - {job.name for job in JOBS})
+    if unknown:
+        print(f"Unknown backfill job(s): {', '.join(unknown)}. Available: {', '.join(j.name for j in JOBS)}")
+        raise typer.Exit(code=1)
+    for name, result in asyncio.run(run_all(names or None)).items():
+        print(f"{name}: {result}")
+
+
+@cli.command()
+def chapters_backfill(
+    org: Annotated[str, typer.Option(help="Only this organization (slug)")] = "",
+    force: Annotated[bool, typer.Option(help="Regenerate videos that already have chapters")] = False,
+    limit: Annotated[int, typer.Option(help="Max videos to process (0 = all)")] = 0,
+    dry_run: Annotated[bool, typer.Option(help="List the videos without generating")] = False,
+):
+    """Generate AI chapters for captioned videos in organizations on a paid plan.
+
+    Only videos with ready captions qualify, since chapters are built from
+    them. Each video costs its organization one AI credit."""
+    result = asyncio.run(_chapters_backfill(org, force, limit, dry_run))
+    print(
+        f"Chapters backfill done. candidates={result['candidates']} "
+        f"ready={result['ready']} failed={result['failed']}"
+        + (" (dry run)" if dry_run else "")
+    )
+
+
+async def _chapters_backfill(org_slug: str, force: bool, limit: int, dry_run: bool) -> dict:
+    from src.services.utils.chapter_jobs import backfill_targets, generate_activity_chapters
+
+    targets = await backfill_targets(org_slug=org_slug or None, force=force)
+    if limit > 0:
+        targets = targets[:limit]
+    ready = failed = 0
+    for activity_uuid in targets:
+        if dry_run:
+            print(f"  would generate: {activity_uuid}")
+            continue
+        if await generate_activity_chapters(activity_uuid, force=force):
+            ready += 1
+        else:
+            failed += 1
+    return {"candidates": len(targets), "ready": ready, "failed": failed}
+
+
+@cli.command()
+def index_backfill(
+    org: Annotated[str, typer.Option(help="Only this organization (slug)")] = "",
+    course: Annotated[str, typer.Option(help="Only this course (course_uuid)")] = "",
+    inline: Annotated[bool, typer.Option(help="Index inline now instead of enqueuing")] = False,
+    transcribe: Annotated[bool, typer.Option(help="Also transcribe media never transcribed (uses the orgs' AI credits)")] = False,
+):
+    """Index existing course content for AI search and the copilot.
+
+    Default: enqueue every course for the running API's in-app consumer. Use
+    --inline to index here instead. Media is only transcribed with
+    --transcribe, since that spends each org's AI credits. The API also runs
+    this on its own every few hours for whatever is missing or out of date."""
+    if not inline:
+        from src.core.redis import get_redis_client
+
+        client = get_redis_client()
+        try:
+            reachable = client is not None and client.ping()
+        except Exception:
+            reachable = False
+        if not reachable:
+            print("Redis is not reachable, so nothing would pick the work up. Use --inline.")
+            raise typer.Exit(code=1)
+    result = asyncio.run(_index_backfill(org, course, inline, transcribe))
+    verb = "indexed" if inline else "enqueued"
+    print(f"Index backfill done. courses={result['courses']} {verb}={result['items']}")
+
+
+async def _index_backfill(org_slug: str, course_uuid: str, inline: bool, transcribe: bool) -> dict:
+    from sqlmodel import select
+
+    from src.core.events.database import _async_session_factory
+    from src.db.courses.courses import Course
+    from src.db.organizations import Organization
+    from src.services.ai.rag import pipeline, queue
+
+    async with _async_session_factory() as db:
+        statement = select(Course.id)
+        if org_slug:
+            statement = statement.join(Organization, Organization.id == Course.org_id).where(
+                Organization.slug == org_slug
+            )
+        if course_uuid:
+            statement = statement.where(Course.course_uuid == course_uuid)
+        course_ids = (await db.execute(statement.order_by(Course.id))).scalars().all()
+
+        items = 0
+        for course_id in course_ids:
+            if inline:
+                items += await pipeline.run_course(course_id, transcribe=transcribe)
+            else:
+                items += await queue.enqueue_course(course_id, db, delay=0, transcribe=transcribe)
+    return {"courses": len(course_ids), "items": items}
+
+
+@cli.command()
+def compute_active_user_overage(
+    year: Annotated[int, typer.Option(help="Calendar year (UTC), e.g. 2026")] = 0,
+    month: Annotated[int, typer.Option(help="Calendar month 1-12 (UTC)")] = 0,
+):
+    """
+    Month-end: compute per-org active-user overage for a calendar month.
+
+    Cron-invoked. COMPUTES and reports only; the platform service performs
+    the Stripe charge. Defaults to the current UTC month when year/month
+    are omitted.
+    """
+    asyncio.run(_compute_active_user_overage(year, month))
+
+
+async def _compute_active_user_overage(year: int, month: int) -> None:
+    from datetime import datetime, timezone
+    from src.security.features_utils.active_users import (
+        get_all_orgs_with_active_user_overage,
+    )
+
+    if not year or not month:
+        now = datetime.now(timezone.utc)
+        year, month = now.year, now.month
+
+    learnhouse_config = get_learnhouse_config()
+    sql_url = learnhouse_config.database_config.sql_connection_string  # type: ignore
+    async_engine = _async_engine(sql_url)
+
+    try:
+        async with AsyncSession(async_engine, expire_on_commit=False) as db_session:
+            rows = await get_all_orgs_with_active_user_overage(year, month, db_session)
+    finally:
+        await async_engine.dispose()
+
+    print(f"Active-user overage for {year}-{month:02d} (UTC): {len(rows)} org(s) over limit")
+    total = 0
+    for r in rows:
+        total += r["overage_usd"]
+        print(
+            f"  org {r['org_id']} [{r['plan']}]: "
+            f"active={r['active_users']} limit={r['plan_limit']} "
+            f"overage={r['overage_units']} (${r['overage_usd']})"
+        )
+    print(f"Total billable overage: ${total}")
+
+
+@cli.command()
+def nudges_run(
+    dry_run: Annotated[bool, typer.Option(help="Render and log, but send nothing")] = False,
+    seed: Annotated[
+        bool,
+        typer.Option(
+            help="Write suppressed ledger rows instead of sending. Run once "
+            "before enabling, so switching on doesn't fire a backlog."
+        ),
+    ] = False,
+    max_sends: Annotated[int, typer.Option(help="Hard ceiling for this run")] = 0,
+    only: Annotated[str, typer.Option(help="Restrict to a single nudge id")] = "",
+    org_id: Annotated[int, typer.Option(help="Restrict to a single org id")] = 0,
+    force: Annotated[
+        bool, typer.Option(help="Bypass the SaaS and kill-switch gates (staging)")
+    ] = False,
+):
+    """
+    Daily: send lifecycle nudges to organization admins.
+
+    Cron-invoked. Sends nothing unless LEARNHOUSE_NUDGES_ENABLED is set and the
+    deployment is SaaS, so deploying this command is not the same as arming
+    it. Start with --dry-run, then --seed, then a small --max-sends.
+    """
+    asyncio.run(
+        _run_nudges(
+            dry_run=dry_run,
+            seed=seed,
+            max_sends=max_sends or None,
+            only=only or None,
+            org_id=org_id or None,
+            force=force,
+        )
+    )
+
+
+async def _run_nudges(
+    *,
+    dry_run: bool,
+    seed: bool,
+    max_sends,
+    only,
+    org_id,
+    force: bool,
+) -> None:
+    from src.services.nudges.runner import run_nudges
+
+    learnhouse_config = get_learnhouse_config()
+    sql_url = learnhouse_config.database_config.sql_connection_string  # type: ignore
+    async_engine = _async_engine(sql_url)
+
+    try:
+        async with AsyncSession(async_engine, expire_on_commit=False) as db_session:
+            stats = await run_nudges(
+                db_session,
+                dry_run=dry_run,
+                seed=seed,
+                max_sends=max_sends,
+                only=only,
+                org_id=org_id,
+                force=force,
+            )
+    finally:
+        await async_engine.dispose()
+
+    mode = "seed" if seed else ("dry-run" if dry_run else "live")
+    result = stats.as_dict()
+    print(f"Nudge run ({mode}): sent={result['sent']} failed={result['failed']}")
+    print(
+        "  skipped: "
+        f"dedupe={result['skipped_dedupe']} "
+        f"cap={result['skipped_cap']} "
+        f"optout={result['skipped_optout']} "
+        f"backfill={result['skipped_backfill']} "
+        f"inactive_org={result['skipped_inactive_org']}"
+    )
+    if result["budget_exhausted"]:
+        print("  budget exhausted; remaining candidates deferred to the next run")
+    for nudge_id, count in result["by_nudge"].items():
+        print(f"    {nudge_id}: {count}")
+
+
+@cli.command()
+def nudges_stats(
+    days: Annotated[int, typer.Option(help="Window to report on")] = 30,
+):
+    """Report what the nudge ledger has recorded. Sends nothing."""
+    asyncio.run(_nudges_stats(days))
+
+
+async def _nudges_stats(days: int) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import func
+    from sqlmodel import select
+
+    from src.db.nudges import NudgeSend
+
+    learnhouse_config = get_learnhouse_config()
+    sql_url = learnhouse_config.database_config.sql_connection_string  # type: ignore
+    async_engine = _async_engine(sql_url)
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+
+    try:
+        async with AsyncSession(async_engine, expire_on_commit=False) as db_session:
+            rows = (
+                await db_session.execute(
+                    select(NudgeSend.nudge_id, NudgeSend.status, func.count())
+                    .where(NudgeSend.claimed_at >= since)
+                    .group_by(NudgeSend.nudge_id, NudgeSend.status)
+                    .order_by(NudgeSend.nudge_id)
+                )
+            ).all()
+    finally:
+        await async_engine.dispose()
+
+    if not rows:
+        print(f"No nudge activity in the last {days} days.")
+        return
+
+    print(f"Nudge activity, last {days} days:")
+    for nudge_id, status, count in rows:
+        print(f"  {nudge_id:45} {status:10} {count}")
+    # A row still in "claimed" means a process died between the ledger write
+    # and the provider call: worth knowing about, never auto-retried.
+    stuck = sum(count for _n, status, count in rows if status == "claimed")
+    if stuck:
+        print(f"\n  {stuck} row(s) stuck in 'claimed': a run died mid-send.")
 
 
 @cli.command()

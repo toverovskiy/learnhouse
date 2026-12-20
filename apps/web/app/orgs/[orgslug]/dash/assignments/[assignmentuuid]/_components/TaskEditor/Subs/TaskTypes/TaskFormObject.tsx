@@ -3,9 +3,10 @@ import { useAssignmentSubmission, useAssignmentTaskSubmissions } from '@componen
 import { useAssignmentsTask, useAssignmentsTaskDispatch } from '@components/Contexts/Assignments/AssignmentsTaskContext';
 import { useLHSession } from '@components/Contexts/LHSessionContext';
 import AssignmentBoxUI from '@components/Objects/Activities/Assignment/AssignmentBoxUI';
+import { answerInputClass } from '@components/Objects/Activities/Assignment/assignmentUI'
 import { getAssignmentTask, getAssignmentTaskSubmissionsUser, handleAssignmentTaskSubmission, updateAssignmentTask } from '@services/courses/assignments';
-import { Check, Info, Minus, Plus, PlusCircle, X, Type } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import { Check, Info, Minus, Plus, PlusCircle, X, TextT } from '@phosphor-icons/react'
+import React, { useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import { v4 as uuidv4 } from 'uuid';
 import { useTranslation } from 'react-i18next';
@@ -53,11 +54,16 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
     const queryClient = useQueryClient();
     // Reveal correct answers only after the submission is GRADED AND the
     // teacher opted in on the assignment. See TaskQuizObject for the same
-    // pattern — keep these consistent across task types.
+    // pattern; keep these consistent across task types.
     const assignmentSubmission = useAssignmentSubmission() as any;
     const submissionIsGraded = Array.isArray(assignmentSubmission)
         && assignmentSubmission.length > 0
         && assignmentSubmission[0].submission_status === 'GRADED';
+    // Handed in (SUBMITTED) or graded: answers can no longer be saved, so
+    // they can't be edited either; typing would only look like it worked.
+    const answersLocked = submissionIsGraded || (Array.isArray(assignmentSubmission)
+        && assignmentSubmission.length > 0
+        && assignmentSubmission[0].submission_status === 'SUBMITTED');
     const showCorrectAnswers = view === 'student'
         && submissionIsGraded
         && !!assignment?.assignment_object?.show_correct_answers;
@@ -79,7 +85,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                 questionText: '', 
                 questionUUID: 'question_' + uuidv4(), 
                 blanks: [{ 
-                    placeholder: 'Enter the correct answer', 
+                    placeholder: t('dashboard.assignments.editor.task_editor.form.default_blank_placeholder'), 
                     correctAnswer: '', 
                     hint: '',
                     blankUUID: 'blank_' + uuidv4() 
@@ -87,6 +93,23 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
             },
         ] : []
     );
+
+    // Did the answer key actually reach the client?
+    //
+    // The API strips `blanks[].correctAnswer` from the task payload whenever the
+    // student isn't allowed to see it yet, notably while retry attempts remain
+    // (see _student_may_see_answer_key; max_retries=0 means unlimited, so it
+    // never reveals). The client can't re-derive that rule (it has no
+    // attempt_number here), so `showCorrectAnswers` can be true while the key is
+    // absent, and the reveal chip would then render an empty
+    // "Expected answer:". Trust the key only when it is genuinely present.
+    const answerKeyPresent = useMemo(
+        () => questions.some((question) =>
+            (question.blanks ?? []).some((blank) => typeof blank.correctAnswer === 'string')
+        ),
+        [questions]
+    );
+    const revealAnswerKey = showCorrectAnswers && answerKeyPresent;
 
     const handleQuestionChange = (index: number, value: string) => {
         const updatedQuestions = [...questions];
@@ -103,7 +126,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
     const addBlank = (qIndex: number) => {
         const updatedQuestions = [...questions];
         updatedQuestions[qIndex].blanks.push({ 
-            placeholder: 'Enter the correct answer', 
+            placeholder: t('dashboard.assignments.editor.task_editor.form.default_blank_placeholder'), 
             correctAnswer: '', 
             hint: '',
             blankUUID: 'blank_' + uuidv4() 
@@ -117,7 +140,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
             updatedQuestions[qIndex].blanks.splice(bIndex, 1);
             setQuestions(updatedQuestions);
         } else {
-            toast.error('Cannot delete the last blank. At least one blank is required.');
+            toast.error(t('dashboard.assignments.editor.task_editor.form.last_blank'));
         }
     };
 
@@ -126,7 +149,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
             questionText: '', 
             questionUUID: 'question_' + uuidv4(), 
             blanks: [{ 
-                placeholder: 'Enter the correct answer', 
+                placeholder: t('dashboard.assignments.editor.task_editor.form.default_blank_placeholder'), 
                 correctAnswer: '', 
                 hint: '',
                 blankUUID: 'blank_' + uuidv4() 
@@ -218,7 +241,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
 
     const submitFC = async (opts?: { silent?: boolean }) => {
         if (userSubmissions.submissions.length === 0) {
-            if (!opts?.silent) toast.error('Please fill in at least one blank before submitting.');
+            if (!opts?.silent) toast.error(t('dashboard.assignments.editor.task_editor.form.fill_one_blank'));
             return false;
         }
 
@@ -237,13 +260,24 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
         );
 
         if (res.success) {
-            if (!opts?.silent) toast.success('Form submitted successfully!');
+            if (!opts?.silent) toast.success(t('dashboard.assignments.editor.task_editor.form.submitted'));
             const savedUUID = res.data?.assignment_task_submission_uuid || userSubmissions.assignment_task_submission_uuid;
             // Baseline = exactly what we sent. Live = the LATEST answers (from
-            // prev), never reverted to the call-time snapshot — so any edit made
+            // prev), never reverted to the call-time snapshot, so any edit made
             // during the save round-trip survives and re-triggers auto-save.
             setInitialUserSubmissions({ ...userSubmissions, assignment_task_submission_uuid: savedUUID });
             setUserSubmissions(prev => ({ ...prev, assignment_task_submission_uuid: savedUUID }));
+            // Keep the shared batch task-submissions cache in step with what we
+            // just persisted. It has a 60s staleTime, so without this a remount
+            // re-hydrates the page-load snapshot and overwrites answers the
+            // learner already saved. Patching (rather than invalidating) is what
+            // makes this safe on the ~1s silent auto-save path.
+            if (res.data) {
+                queryClient.setQueryData(
+                    queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+                    (prev: any) => (prev ? { ...prev, [assignmentTaskUUID]: res.data } : prev)
+                );
+            }
             // Silent auto-saves skip the refetch (draft save; would re-hydrate).
             if (!opts?.silent) {
                 queryClient.invalidateQueries({ queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) });
@@ -251,14 +285,23 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
             return true;
         } else {
             console.error('Submission error:', res);
-            if (!opts?.silent) toast.error('Error submitting form, please retry later.');
+            if (!opts?.silent) toast.error(t('dashboard.assignments.editor.task_editor.form.submit_error'));
             return false;
         }
     };
 
     const gradeCustomFC = async (grade: number, feedback?: string) => {
         if (!user_id) {
-            toast.error('User ID is required for grading.');
+            toast.error(t('dashboard.assignments.editor.grading.user_id_required'));
+            return;
+        }
+        // There must be an existing submission row to grade. Without this guard
+        // (the siblings already have it) the PUT falls through to an upsert on
+        // the CALLER's own row (the instructor's), where the grade is silently
+        // forced to 0 while the UI reports success, and the student's task stays
+        // ungraded.
+        if (!userSubmissions?.assignment_task_submission_uuid) {
+            toast.error(t('dashboard.assignments.submissions.preview.not_submitted'));
             return;
         }
         await applyManualGrade({
@@ -277,7 +320,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
 
     const gradeFC = async () => {
         if (!user_id) {
-            toast.error('User ID is required for grading.');
+            toast.error(t('dashboard.assignments.editor.grading.user_id_required'));
             return;
         }
 
@@ -287,11 +330,17 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
 
         questions.forEach((question) => {
             question.blanks.forEach((blank) => {
+                // Mirror the server grader: a blank with no configured answer
+                // can't be auto-scored, so it counts toward neither the
+                // numerator nor the denominator. Counting it here inflated the
+                // denominator and made this preview grade lower than the server's.
+                const correct = (blank.correctAnswer ?? '').trim();
+                if (!correct) return;
                 totalBlanks++;
                 const userAnswer = userSubmissions.submissions.find(
                     (submission) => submission.questionUUID === question.questionUUID && submission.blankUUID === blank.blankUUID
                 );
-                if (userAnswer && userAnswer.answer.toLowerCase().trim() === blank.correctAnswer.toLowerCase().trim()) {
+                if (userAnswer && userAnswer.answer.toLowerCase().trim() === correct.toLowerCase()) {
                     correctAnswers++;
                 }
             });
@@ -312,9 +361,9 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
         const res = await handleAssignmentTaskSubmission(values, assignmentTaskUUID, assignment.assignment_object.assignment_uuid, access_token);
         if (res.success) {
             getAssignmentTaskSubmissionFromIdentifiedUserUI();
-            toast.success(`Task graded successfully with ${finalGrade} points (${correctAnswers}/${totalBlanks} correct)`);
+            toast.success(t('dashboard.assignments.editor.task_editor.form.graded_success_detail', { grade: finalGrade, correct: correctAnswers, total: totalBlanks }));
         } else {
-            toast.error('Error grading task, please retry later.');
+            toast.error(t('dashboard.assignments.editor.grading.graded_error'));
         }
     };
 
@@ -326,21 +375,22 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
         if (assignmentTaskUUID) {
             const res = await getAssignmentTaskSubmissionsUser(assignmentTaskUUID, user_id, assignment.assignment_object.assignment_uuid, access_token);
             if (res.success) {
-                setUserSubmissions({
+                // A learner who never answered this task has no submissions
+                // array; keep the shape the render code relies on.
+                const hydrated = {
                     ...res.data.task_submission,
+                    submissions: Array.isArray(res.data.task_submission?.submissions) ? res.data.task_submission.submissions : [],
                     assignment_task_submission_uuid: res.data.assignment_task_submission_uuid
-                });
-                setInitialUserSubmissions({
-                    ...res.data.task_submission,
-                    assignment_task_submission_uuid: res.data.assignment_task_submission_uuid
-                });
+                };
+                setUserSubmissions(hydrated);
+                setInitialUserSubmissions(hydrated);
                 setUserSubmissionObject(res.data);
             }
         }
     }
 
     useEffect(() => {
-        // Used only by grading view — student view hydrates from useAssignments() context
+        // Used only by grading view; student view hydrates from useAssignments() context
         const loadAssignmentTask = async () => {
             if (assignmentTaskUUID) {
                 const res = await getAssignmentTask(assignmentTaskUUID, access_token);
@@ -430,7 +480,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                 questionText: '', 
                 questionUUID: 'question_' + uuidv4(), 
                 blanks: [{ 
-                    placeholder: 'Enter the correct answer', 
+                    placeholder: t('dashboard.assignments.editor.task_editor.form.default_blank_placeholder'), 
                     correctAnswer: '', 
                     hint: '',
                     blankUUID: 'blank_' + uuidv4() 
@@ -459,13 +509,13 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
             >
                 {view === 'grading' && (
                     <div className="mb-6 p-4 bg-gradient-to-r from-blue-50 to-indigo-50 rounded-lg border border-blue-200">
-                        <h3 className="text-sm font-semibold text-gray-800 mb-2">Submission Summary</h3>
+                        <h3 className="text-sm font-semibold text-gray-800 mb-2">{t('dashboard.assignments.editor.task_editor.form.summary_title')}</h3>
                         <div className="grid grid-cols-3 gap-4 text-sm">
                             <div className="text-center">
                                 <div className="text-lg font-bold text-blue-600">
                                     {questions.flatMap(q => q.blanks).length}
                                 </div>
-                                <div className="text-gray-600">Total Blanks</div>
+                                <div className="text-gray-600">{t('dashboard.assignments.editor.task_editor.form.total_blanks')}</div>
                             </div>
                             <div className="text-center">
                                 <div className="text-lg font-bold text-green-600">
@@ -474,7 +524,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                                         return userAnswer && userAnswer.answer.toLowerCase().trim() === blank.correctAnswer.toLowerCase().trim();
                                     }).length}
                                 </div>
-                                <div className="text-gray-600">Correct</div>
+                                <div className="text-gray-600">{t('dashboard.assignments.editor.task_editor.form.correct')}</div>
                             </div>
                             <div className="text-center">
                                 <div className="text-lg font-bold text-red-600">
@@ -483,7 +533,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                                         return userAnswer && userAnswer.answer.toLowerCase().trim() === blank.correctAnswer.toLowerCase().trim();
                                     }).length}
                                 </div>
-                                <div className="text-gray-600">Incorrect</div>
+                                <div className="text-gray-600">{t('dashboard.assignments.editor.task_editor.form.incorrect')}</div>
                             </div>
                         </div>
                     </div>
@@ -496,9 +546,13 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                                     <input
                                         value={question.questionText}
                                         onChange={(e) => handleQuestionChange(qIndex, e.target.value)}
-                                        placeholder="Enter your question with blanks (use ___ for blanks)"
+                                        placeholder={t('dashboard.assignments.editor.task_editor.form.question_placeholder')}
                                         className="w-full px-3 text-neutral-600 bg-[#00008b00] border-2 border-gray-200 rounded-md border-dotted text-sm font-bold"
                                     />
+                                ) : view === 'student' ? (
+                                    <p className="w-full text-[15px] font-semibold leading-snug text-neutral-900">
+                                        {question.questionText}
+                                    </p>
                                 ) : (
                                     <p className="w-full px-3 text-neutral-600 bg-[#00008b00] border-2 border-gray-200 rounded-md border-dotted text-sm font-bold">
                                         {question.questionText}
@@ -516,31 +570,60 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
 
                             {/* Blanks section */}
                             <div className="flex flex-col space-y-2">
-                                {question.blanks.map((blank, bIndex) => (
+                                {question.blanks.map((blank, bIndex) => view === 'student' ? (
+                                    // Learner: a plain labelled field per blank.
+                                    <div key={bIndex} className="flex flex-col gap-1.5">
+                                        <input
+                                            value={userSubmissions.submissions?.find(
+                                                (submission) => submission.questionUUID === question.questionUUID && submission.blankUUID === blank.blankUUID
+                                            )?.answer || ''}
+                                            onChange={(e) => !answersLocked && handleUserAnswerChange(question.questionUUID!, blank.blankUUID!, e.target.value)}
+                                            onBlur={(e) => !answersLocked && handleUserAnswerBlur(question.questionUUID!, blank.blankUUID!, e.target.value)}
+                                            onPaste={handlePaste}
+                                            readOnly={answersLocked}
+                                            placeholder={blank.placeholder}
+                                            aria-label={blank.placeholder || question.questionText}
+                                            data-blank-id={blank.blankUUID}
+                                            className={answerInputClass}
+                                        />
+                                        {/* Nothing at all when this blank's key was withheld:
+                                            an empty "Expected answer:" is worse than nothing. */}
+                                        {revealAnswerKey && typeof blank.correctAnswer === 'string' && (
+                                            <span className="inline-flex w-fit items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs text-emerald-700">
+                                                <Check size={11} />
+                                                <span className="font-semibold">{t('assignments.form.expected_answer')}:</span>
+                                                <span>{blank.correctAnswer}</span>
+                                            </span>
+                                        )}
+                                        {blank.hint && (
+                                            <p className="text-xs text-sky-700">💡 {blank.hint}</p>
+                                        )}
+                                    </div>
+                                ) : (
                                     <div key={bIndex} className="flex">
-                                        <div className={"blank-item outline-3 outline-white pr-2 shadow-sm w-full flex items-center space-x-2 min-h-[40px] hover:bg-opacity-100 hover:shadow-md rounded-lg bg-white text-sm duration-150 ease-linear nice-shadow " + (view == 'student' ? 'active:scale-105' : '')}>
-                                            <div className="font-bold text-base flex items-center justify-center h-full w-[40px] rounded-l-md text-slate-800 bg-slate-100/80">
-                                                <Type size={14} />
+                                        <div className="blank-item outline-3 outline-white pe-2 shadow-sm w-full flex items-center space-x-2 min-h-[40px] hover:bg-opacity-100 hover:shadow-md rounded-lg bg-white text-sm duration-150 ease-linear nice-shadow">
+                                            <div className="font-bold text-base flex flex-none items-center justify-center self-stretch w-[40px] rounded-s-md text-slate-800 bg-slate-100/80">
+                                                <TextT size={14} />
                                             </div>
                                             {view === 'teacher' ? (
                                                 <div className="flex flex-col space-y-1 w-full py-2">
                                                     <input
                                                         value={blank.placeholder}
                                                         onChange={(e) => handleBlankChange(qIndex, bIndex, 'placeholder', e.target.value)}
-                                                        placeholder="Placeholder text for the blank"
-                                                        className="w-full mx-2 px-3 pr-6 text-neutral-600 bg-[#00008b00] border-2 border-gray-200 rounded-md border-dotted text-sm font-bold"
+                                                        placeholder={t('dashboard.assignments.editor.task_editor.form.blank_placeholder')}
+                                                        className="w-full mx-2 px-3 pe-6 text-neutral-600 bg-[#00008b00] border-2 border-gray-200 rounded-md border-dotted text-sm font-bold"
                                                     />
                                                     <input
                                                         value={blank.correctAnswer}
                                                         onChange={(e) => handleBlankChange(qIndex, bIndex, 'correctAnswer', e.target.value)}
-                                                        placeholder="Correct answer"
-                                                        className="w-full mx-2 px-3 pr-6 text-neutral-600 bg-lime-50 border-2 border-lime-200 rounded-md border-dotted text-sm font-bold"
+                                                        placeholder={t('dashboard.assignments.editor.task_editor.form.correct_answer')}
+                                                        className="w-full mx-2 px-3 pe-6 text-neutral-600 bg-lime-50 border-2 border-lime-200 rounded-md border-dotted text-sm font-bold"
                                                     />
                                                     <input
                                                         value={blank.hint || ''}
                                                         onChange={(e) => handleBlankChange(qIndex, bIndex, 'hint', e.target.value)}
                                                         placeholder={t('dashboard.assignments.editor.task_editor.general.hint_optional')}
-                                                        className="w-full mx-2 px-3 pr-6 text-neutral-600 bg-blue-50 border-2 border-blue-200 rounded-md border-dotted text-xs"
+                                                        className="w-full mx-2 px-3 pe-6 text-neutral-600 bg-blue-50 border-2 border-blue-200 rounded-md border-dotted text-xs"
                                                     />
                                                 </div>
                                             ) : view === 'grading' ? (
@@ -551,11 +634,11 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                                                                 (submission) => submission.questionUUID === question.questionUUID && submission.blankUUID === blank.blankUUID
                                                             )?.answer || ''}
                                                             readOnly
-                                                            className="flex-1 px-3 pr-6 text-neutral-600 bg-gray-50 border-2 border-gray-200 rounded-md text-sm font-bold"
+                                                            className="flex-1 px-3 pe-6 text-neutral-600 bg-gray-50 border-2 border-gray-200 rounded-md text-sm font-bold"
                                                         />
                                                     </div>
                                                     <div className="mx-2 text-xs text-gray-600">
-                                                        <span className="font-semibold">Expected:</span> {blank.correctAnswer}
+                                                        <span className="font-semibold">{t('dashboard.assignments.editor.task_editor.form.expected')}</span> {blank.correctAnswer}
                                                     </div>
                                                     {blank.hint && (
                                                         <div className="mx-2 text-xs text-blue-600 italic">💡 {blank.hint}</div>
@@ -573,9 +656,15 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                                                         readOnly={submissionIsGraded}
                                                         placeholder={blank.placeholder}
                                                         data-blank-id={blank.blankUUID}
-                                                        className="w-full mx-2 px-3 pr-6 text-neutral-600 bg-[#00008b00] border-2 border-gray-200 rounded-md focus:border-blue-400 focus:ring-2 focus:ring-blue-200 text-sm font-bold transition-all"
+                                                        className="w-full mx-2 px-3 pe-6 py-2 md:py-0 text-neutral-600 bg-[#00008b00] border-2 border-gray-200 rounded-md focus:border-blue-400 focus:ring-2 focus:ring-blue-200 text-sm font-bold transition-all"
                                                     />
-                                                    {showCorrectAnswers && (
+                                                    {/* Render nothing at all when this blank's key
+                                                        was withheld; the learner still sees their
+                                                        own answer and their score. An empty
+                                                        "Expected answer:" is worse than nothing.
+                                                        Checked per blank too, so a partially
+                                                        stripped payload can't leak a blank chip. */}
+                                                    {revealAnswerKey && typeof blank.correctAnswer === 'string' && (
                                                         <div className="mx-2 text-xs text-emerald-700 bg-emerald-50 px-2 py-1 rounded-md inline-flex items-center space-x-1 w-fit">
                                                             <Check size={11} />
                                                             <span className="font-semibold">{t('assignments.form.expected_answer')}:</span>
@@ -608,30 +697,13 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                                                     )?.answer?.toLowerCase().trim() === blank.correctAnswer.toLowerCase().trim() ? (
                                                         <>
                                                             <Check size={12} className="mx-auto" />
-                                                            <p className="mx-auto font-bold text-xs">Correct</p>
+                                                            <p className="mx-auto font-bold text-xs">{t('dashboard.assignments.editor.task_editor.form.correct')}</p>
                                                         </>
                                                     ) : (
                                                         <>
                                                             <X size={12} className="mx-auto" />
-                                                            <p className="mx-auto font-bold text-xs">Incorrect</p>
+                                                            <p className="mx-auto font-bold text-xs">{t('dashboard.assignments.editor.task_editor.form.incorrect')}</p>
                                                         </>
-                                                    )}
-                                                </div>
-                                            )}
-                                            {view === 'student' && (
-                                                <div className={`w-[20px] flex-none flex items-center h-[20px] rounded-lg ${
-                                                    userSubmissions.submissions.find(
-                                                        (submission) => submission.questionUUID === question.questionUUID && submission.blankUUID === blank.blankUUID
-                                                    )?.answer?.trim()
-                                                        ? "bg-green-200/60 text-green-500"
-                                                        : "bg-slate-200/60 text-slate-500"
-                                                } text-sm transition-all ease-linear`}>
-                                                    {userSubmissions.submissions.find(
-                                                        (submission) => submission.questionUUID === question.questionUUID && submission.blankUUID === blank.blankUUID
-                                                    )?.answer?.trim() ? (
-                                                        <Check size={12} className="mx-auto" />
-                                                    ) : (
-                                                        <X size={12} className="mx-auto" />
                                                     )}
                                                 </div>
                                             )}
@@ -660,7 +732,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
                             onClick={addQuestion}
                         >
                             <PlusCircle size={14} className="inline-block" />
-                            <span>Add Question</span>
+                            <span>{t('dashboard.assignments.editor.task_editor.form.add_question')}</span>
                         </div>
                     </div>
                 )}
@@ -671,7 +743,7 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
     return (
         <div className='flex flex-row space-x-2 text-sm items-center'>
             <Info size={12} />
-            <p>No questions found</p>
+            <p>{t('dashboard.assignments.editor.task_editor.quiz.no_questions')}</p>
         </div>
     );
 }

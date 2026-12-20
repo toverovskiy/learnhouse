@@ -25,7 +25,7 @@ import { Input } from '@components/ui/input'
 import { Label } from '@components/ui/label'
 import { constructAcceptValue } from '@/lib/constants'
 import { uploadNewImageFile } from '@services/blocks/Image/images'
-import { getActivityBlockMediaDirectory } from '@services/media/media'
+import { getBlockPosterUrl } from '@services/media/media'
 import { safeExternalUrl } from '@services/security/url'
 
 const SUPPORTED_FILES = constructAcceptValue(['jpg', 'png', 'webp', 'gif'])
@@ -77,20 +77,7 @@ function ExternalVideoComponent(props: any) {
     course?.courseStructure?.course_uuid ||
     course?.course_uuid ||
     props.extension.options.courseUuid
-  const fileId = blockObject?.content
-    ? `${blockObject.content.file_id}.${blockObject.content.file_format}`
-    : null
-  const coverUrl =
-    blockObject && orgUuid && courseUuid && activityUuid && fileId
-      ? getActivityBlockMediaDirectory(
-          orgUuid,
-          courseUuid,
-          activityUuid,
-          blockObject.block_uuid,
-          fileId,
-          'imageBlock'
-        )
-      : null
+  const coverUrl = getBlockPosterUrl(blockObject, orgUuid, courseUuid, activityUuid)
 
   const safeUrl = safeExternalUrl(props.node.attrs.url)
   const validInputUrl = safeExternalUrl(inputUrl)
@@ -395,7 +382,7 @@ function ExternalVideoComponent(props: any) {
         <div className={`flex w-full ${alignClass}`}>
           <article className="relative my-2 w-full min-w-0 max-w-[560px] overflow-visible rounded-xl bg-white nice-shadow">
             {isEditable && (
-              <div className="absolute -right-3 -top-3 z-20 flex flex-col gap-2">
+              <div className="absolute -end-3 -top-3 z-20 flex flex-col gap-2">
                 <button
                   type="button"
                   onClick={handleEdit}
@@ -455,7 +442,7 @@ function ExternalVideoComponent(props: any) {
 
             {isEditable && (
               <div className="flex items-center justify-center gap-1 border-t border-neutral-100 px-4 py-3">
-                <span className="mr-1 text-xs text-neutral-500">
+                <span className="me-1 text-xs text-neutral-500">
                   {t('editor.blocks.external_video_block.align')}:
                 </span>
                 {ALIGNMENTS.map(({ value, icon: Icon }) => (

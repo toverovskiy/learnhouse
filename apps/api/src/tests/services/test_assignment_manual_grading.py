@@ -4,7 +4,7 @@ Regression tests for teacher MANUAL grading vs. server-side re-verification.
 Bug: ``_apply_grade_and_finalize`` re-verified server-gradable task types
 (SHORT_ANSWER, NUMBER_ANSWER, QUIZ, FORM, CODE) on EVERY grading flow. On the
 teacher's manual grading path that silently overwrote the instructor's
-explicit per-task grade with a grade re-derived from the student's answer — so
+explicit per-task grade with a grade re-derived from the student's answer, so
 a teacher could never award credit the exact-matcher would mark wrong, and the
 dashboard "Full/Half/Zero" grade controls had no effect on submit.
 
@@ -136,6 +136,32 @@ class TestManualGradeOverridePreserved:
         assert computed["percentage"] == 100.0
         assert submission.submission_status == AssignmentUserSubmissionStatus.GRADED
         assert submission.overall_feedback == "Credit for reasoning"
+
+
+class TestGradeNotifiesEE:
+    async def test_grading_tells_ee_the_learner_progressed(
+        self, db, org, course, chapter, activity, regular_user
+    ):
+        # EE forwards grades to external gradebooks (LTI); it must hear about
+        # every grade, including bulk regrades that skip the webhook.
+        assignment, submission = await _setup(
+            db, org, course, chapter, activity, regular_user,
+            student_answer="5", stored_grade=100, manually_graded=True,
+        )
+        with patch(_PATCH_DISPATCH, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments.notify_ee_learner_progress"
+        ) as notify:
+            await _apply_grade_and_finalize(
+                assignment=assignment,
+                course=course,
+                user_id=regular_user.id,
+                assignment_user_submission=submission,
+                db_session=db,
+                overall_feedback=None,
+                auto_graded=False,
+                dispatch_webhook=False,
+            )
+        notify.assert_called_once_with(regular_user.id, course.id)
 
 
 class TestAutoGradeStillReverifies:
@@ -313,7 +339,9 @@ class TestQuizManualOverride:
             db, org, course, chapter, activity, regular_user,
             stored_grade=100, manually_graded=False,
         )
-        with patch(_PATCH_DISPATCH, new_callable=AsyncMock):
+        with patch(_PATCH_DISPATCH, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments.track", new_callable=AsyncMock
+        ) as mock_track:
             computed = await _apply_grade_and_finalize(
                 assignment=assignment,
                 course=course,
@@ -324,6 +352,21 @@ class TestQuizManualOverride:
             )
         assert computed["grade"] == 67
         assert computed["percentage"] == 67.0
+        events = {c.kwargs["event_name"]: c.kwargs for c in mock_track.await_args_list}
+        assert events["assignment_graded"]["user_id"] == regular_user.id
+        assert events["assignment_graded"]["properties"] == {
+            "course_uuid": course.course_uuid,
+            "assignment_uuid": assignment.assignment_uuid,
+            "grade": 67,
+            "max_grade": 100,
+            "passed": computed["passed"],
+        }
+        assert events["quiz_submitted"]["properties"] == {
+            "course_uuid": course.course_uuid,
+            "score": 67,
+            "max_score": 100,
+            "passed": computed["tasks"][0]["passed"],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +480,7 @@ class TestCodeUnverifiableDefersAutoGrade:
                 auto_graded=True,
             )
         assert computed == {"finalized": False, "reason": "code_unverifiable"}
-        # Left pending — NOT flipped to GRADED, and no graded webhook fired.
+        # Left pending: NOT flipped to GRADED, and no graded webhook fired.
         assert submission.submission_status == AssignmentUserSubmissionStatus.SUBMITTED
         dispatch.assert_not_called()
 
@@ -468,3 +511,50 @@ class TestCodeUnverifiableDefersAutoGrade:
             )
         assert computed.get("finalized") is not False
         assert submission.submission_status == AssignmentUserSubmissionStatus.GRADED
+
+
+class TestTaskListIsReusedNotRefetched:
+    """The submit path loads the task list to decide whether every task is
+    auto-gradable, then hands that same list to the grading helper instead of
+    querying for it a second time inside one request."""
+
+    async def test_passed_in_tasks_are_used_instead_of_a_fresh_query(
+        self, db, org, course, chapter, activity, regular_user
+    ):
+        assignment, submission = await _setup(
+            db, org, course, chapter, activity, regular_user,
+            student_answer="4", stored_grade=100, manually_graded=True,
+        )
+
+        # An empty list is something the DB would never return here, so if the
+        # helper still queried we would see the real task's max_grade instead.
+        with patch(_PATCH_DISPATCH, new_callable=AsyncMock):
+            computed = await _apply_grade_and_finalize(
+                assignment=assignment,
+                course=course,
+                user_id=regular_user.id,
+                assignment_user_submission=submission,
+                db_session=db,
+                auto_graded=True,
+                assignment_tasks=[],
+            )
+
+        assert computed["max_grade"] == 0
+
+    async def test_omitting_them_still_loads_the_tasks(
+        self, db, org, course, chapter, activity, regular_user
+    ):
+        assignment, submission = await _setup(
+            db, org, course, chapter, activity, regular_user,
+            student_answer="4", stored_grade=100, manually_graded=True,
+        )
+        with patch(_PATCH_DISPATCH, new_callable=AsyncMock):
+            computed = await _apply_grade_and_finalize(
+                assignment=assignment,
+                course=course,
+                user_id=regular_user.id,
+                assignment_user_submission=submission,
+                db_session=db,
+                auto_graded=True,
+            )
+        assert computed["max_grade"] > 0

@@ -1,5 +1,7 @@
+import logging
 from datetime import datetime
 from src.db.organization_config import OrganizationConfig
+from src.services.orgs.org_config_lookup import get_session_org_config
 from src.db.billing_usage import UsageEvent
 from src.db.user_organizations import UserOrganization
 from src.db.courses.courses import Course
@@ -21,6 +23,8 @@ from src.security.features_utils.plans import (
     plan_meets_requirement,
     get_required_plan_for_feature,
 )
+
+logger = logging.getLogger(__name__)
 
 FeatureSet: TypeAlias = Literal[
     "admin_seats",
@@ -46,7 +50,7 @@ REDIS_TRACKED_FEATURES = {"ai", "analytics", "api", "assignments", "collaboratio
 # Count-limited features whose usage is enforced by counting ACTUAL DB rows
 # rather than a mutable Redis counter. Counting rows makes enforcement
 # self-healing: the Redis usage counter could drift or be lost (it is an
-# ephemeral cache), which silently disabled these limits — e.g. a free org
+# ephemeral cache), which silently disabled these limits, e.g. a free org
 # could exceed its 5-assignment cap once the counter was gone. usergroups,
 # podcasts and assignments are all org-scoped DB entities, so their live count
 # is authoritative. (usergroups/podcasts are also disabled on the free plan, so
@@ -55,7 +59,7 @@ DB_COUNTED_FEATURES = PLAN_BASED_FEATURES | {"usergroups", "podcasts", "assignme
 
 
 def _is_non_saas() -> bool:
-    """Check if deployment is in a non-SaaS mode (EE or OSS) — disables plan-based limits."""
+    """Check if deployment is in a non-SaaS mode (EE or OSS), which disables plan-based limits."""
     return get_deployment_mode() != 'saas'
 
 
@@ -70,13 +74,33 @@ def _get_redis_client():
     return r
 
 
-def _get_org_plan(org_config: OrganizationConfig) -> PlanLevel:
-    """Get the organization's current plan (supports v1 and v2 config)."""
-    config = org_config.config or {}
-    version = config.get("config_version", "1.0")
+_LIMIT_NOUNS = {"members": "members", "admin_seats": "admin seats", "courses": "courses"}
+
+
+def _limit_detail(feature: str, limit: int) -> str:
+    """The 403 for a reached plan limit. Starts with the stable "Usage Limit
+    has been reached for X" prefix clients match on, then says what it means:
+    nothing is removed, only adding more needs a bigger plan."""
+    noun = _LIMIT_NOUNS.get(feature, feature.replace("_", " "))
+    return (
+        f"Usage Limit has been reached for {feature.capitalize()}. "
+        f"Your plan includes {limit} {noun}. Everything you already have stays; "
+        f"upgrade to add more."
+    )
+
+
+def _plan_from_config_dict(config: dict) -> PlanLevel:
+    """Read the plan out of a raw org config dict (supports v1 and v2 layout)."""
+    config = config or {}
+    version = str(config.get("config_version", "1.0"))
     if version.startswith("2"):
         return config.get("plan", "free")
     return config.get("cloud", {}).get("plan", "free")
+
+
+def _get_org_plan(org_config: OrganizationConfig) -> PlanLevel:
+    """Get the organization's current plan (supports v1 and v2 config)."""
+    return _plan_from_config_dict(org_config.config or {})
 
 
 # ============================================================================
@@ -190,6 +214,17 @@ async def log_usage_event(
     if feature not in PLAN_BASED_FEATURES:
         return
 
+    # UsageEvent is the billing ledger that get_peak_usage and
+    # calculate_billable_overage read. The demo generator never calls this, but
+    # the demo creates and destroys members and courses on every refresh, so a
+    # future caller wiring usage logging into a path the refresh touches would
+    # quietly start billing against synthetic churn. Cheaper to make that
+    # impossible here than to re-audit every call site later.
+    from src.services.demo.guards import is_demo_org
+
+    if await is_demo_org(org_id, db_session):
+        return
+
     # Get current actual count
     usage_after = await _get_actual_usage(feature, org_id, db_session)
 
@@ -297,14 +332,14 @@ async def check_limits_with_usage(
             detail=f"{feature.capitalize()} is not enabled for this organization",
         )
 
-    # Unlimited (limit=0) — no usage check needed
+    # Unlimited (limit=0): no usage check needed
     if resolved["limit"] == 0:
         return True
 
     org_plan = _get_org_plan(org_config)
     feature_limit = resolved["limit"]
 
-    # DB-counted features — enforce against the live row count so the limit
+    # DB-counted features: enforce against the live row count so the limit
     # cannot be bypassed by a drifted/lost Redis usage counter.
     if feature in DB_COUNTED_FEATURES:
         current_usage = await _get_actual_usage(feature, org_id, db_session)
@@ -316,7 +351,7 @@ async def check_limits_with_usage(
             else:
                 raise HTTPException(
                     status_code=403,
-                    detail=f"Usage Limit has been reached for {feature.capitalize()}",
+                    detail=_limit_detail(feature, feature_limit),
                 )
         return True
 
@@ -378,7 +413,7 @@ async def check_members_limit_with_pending(
     if current + max(pending_and_new, 0) > feature_limit:
         raise HTTPException(
             status_code=403,
-            detail="Usage Limit has been reached for Members",
+            detail=_limit_detail("members", feature_limit),
         )
     return True
 
@@ -392,6 +427,7 @@ async def increase_feature_usage(
     # Plan-based features - log event
     if feature in PLAN_BASED_FEATURES:
         await log_usage_event(org_id, feature, "add", db_session)
+        await _warn_if_near_limit(feature, org_id, db_session)
         return True
 
     # Redis-tracked features
@@ -404,7 +440,37 @@ async def increase_feature_usage(
         feature_usage_count = int(feature_usage)
 
     r.set(f"{feature}_usage:{org_id}", feature_usage_count + 1)
+    await _warn_if_near_limit(feature, org_id, db_session)
     return True
+
+
+# Share of a count limit at which the org's admins get a heads-up.
+NEAR_LIMIT_RATIO = 0.8
+
+
+async def _warn_if_near_limit(feature: str, org_id: int, db_session: AsyncSession) -> None:
+    """Notify the org's admins once a day while a count-limited feature sits at
+    or above 80% of its plan limit. Never raises."""
+    if feature not in DB_COUNTED_FEATURES or _is_non_saas():
+        return
+    try:
+        from src.security.features_utils.resolve import resolve_feature
+
+        org_config = await _get_org_config(org_id, db_session)
+        if org_config is None:
+            return
+        resolved = resolve_feature(feature, org_config.config or {}, org_id)
+        limit = resolved["limit"]
+        if not resolved["enabled"] or not limit or limit < 0:
+            return
+        used = await _get_actual_usage(feature, org_id, db_session)
+        if used < limit * NEAR_LIMIT_RATIO:
+            return
+        from src.services.feature_notifications import notify_plan_limit_near
+
+        await notify_plan_limit_near(db_session, org_id, feature, used, limit)
+    except Exception:
+        logger.warning("Plan limit check failed for %s in org %s", feature, org_id, exc_info=True)
 
 
 async def decrease_feature_usage(
@@ -738,6 +804,13 @@ async def get_all_orgs_with_overage(
 # Admin Seat Management
 # ============================================================================
 
+async def _seat_cap_exempt(org_id: int, db_session: AsyncSession) -> bool:
+    """The shared demo org joins every visitor as an admin: never capped."""
+    from src.services.demo.guards import is_demo_org
+
+    return await is_demo_org(org_id, db_session)
+
+
 async def check_admin_seat_limit(
     org_id: int,
     db_session: AsyncSession,
@@ -750,9 +823,41 @@ async def check_admin_seat_limit(
         True if allowed
 
     Raises:
-        HTTPException if limit reached (for free plan)
+        HTTPException 403 if the plan's admin-seat limit is already reached.
+
+    NOTE: ``admin_seats`` is NOT a resolvable feature; it has no plan
+    ``enabled`` flag of its own (it is derived from ``members.admin_limit``).
+    Routing it through ``check_limits_with_usage``/``resolve_feature`` therefore
+    resolved it as "disabled" for EVERY SaaS org and 403'd every admin promotion
+    with "Admin_seats is not enabled". Resolve the limit directly from the plan
+    (``get_plan_limit``) and enforce against the live seat count instead.
     """
-    return await check_limits_with_usage("admin_seats", org_id, db_session)
+    if _is_non_saas():
+        return True
+
+    org_config = await _get_org_config(org_id, db_session)
+    if org_config is None:
+        # Degrade open on a misconfigured org rather than blocking role changes.
+        return True
+
+    org_plan = _get_org_plan(org_config)
+    # Every plan caps admin seats (pricing: Standard 3, Pro 10, Business 25,
+    # Enterprise unlimited), the same cap invitations already apply
+    # (invitations.policy.capacity). Admins already over it keep their seat;
+    # only a new one is refused.
+    limit = get_plan_limit(org_plan, "admin_seats")
+    if limit <= 0:
+        return True  # 0 == unlimited
+    if await _seat_cap_exempt(org_id, db_session):
+        return True
+
+    current = await _get_actual_admin_seat_count(org_id, db_session)
+    if current >= limit:
+        raise HTTPException(
+            status_code=403,
+            detail=_limit_detail("admin_seats", limit),
+        )
+    return True
 
 
 def _role_grants_dashboard_access(role: Optional[Role]) -> bool:
@@ -786,10 +891,10 @@ async def enforce_admin_seat_limit_for_role_rights_change(
     turned ON (false -> true).
 
     Because seats are derived from role rights, flipping a role that N members
-    already hold instantly converts all N into admin seats — a bulk grant that
+    already hold instantly converts all N into admin seats, a bulk grant that
     the per-assignment gate cannot see. This validates the projected seat total
     (current seats + the holders about to be converted) against the plan limit.
-    No-op for non-SaaS, paid plans, unlimited seats, or a role held by nobody.
+    No-op for non-SaaS, unlimited seats, the demo org, or a role held by nobody.
     """
     if _is_non_saas():
         return
@@ -809,12 +914,11 @@ async def enforce_admin_seat_limit_for_role_rights_change(
     if org_config is None:
         return
     org_plan = _get_org_plan(org_config)
-    if org_plan not in ("free",):
-        return  # paid plans allow overage
-
     limit = get_plan_limit(org_plan, "admin_seats")
     if limit <= 0:
         return  # unlimited
+    if await _seat_cap_exempt(org_id, db_session):
+        return
 
     # Holders of a non-dashboard role are not currently counted as seats, so the
     # projected total is the current seat count plus everyone about to convert.
@@ -822,7 +926,7 @@ async def enforce_admin_seat_limit_for_role_rights_change(
     if current + holders > limit:
         raise HTTPException(
             status_code=403,
-            detail="Usage Limit has been reached for Admin_seats",
+            detail=_limit_detail("admin_seats", limit),
         )
 
 
@@ -837,12 +941,12 @@ async def enforce_admin_seat_limit_for_role_change(
 
     Only a NET-NEW seat is checked:
     - Granting a non-dashboard role (a demotion, or a normal-member role) never
-      raises — you can always remove admins or add regular members.
+      raises; you can always remove admins or add regular members.
     - Moving a user who already occupies an admin seat between two
       dashboard-access roles consumes no new seat, so it is not blocked.
     - Granting a dashboard-access role to a user who does not already hold one
       (a promotion, or a brand-new admin membership) is gated by
-      ``check_admin_seat_limit`` and raises 403 for a free org at its limit.
+      ``check_admin_seat_limit`` and raises 403 for an org at its limit.
     """
     if not _role_grants_dashboard_access(new_role):
         return
@@ -904,19 +1008,21 @@ def is_role_dashboard_enabled(role: Role) -> bool:
 
 
 # ============================================================================
-# Purchased Member Seats (Redis)
-# ============================================================================
-
-def get_purchased_member_seats(org_id: int) -> int:
-    """Get purchased member seats from Redis."""
-    r = _get_redis_client()
-    val = r.get(f"member_seats_purchased:{org_id}")
-    return int(val) if val else 0
-
-
-# ============================================================================
 # AI Credit Management Functions (Redis)
 # ============================================================================
+
+async def _base_ai_credits(org_id: int, org_plan: str, db_session: AsyncSession) -> int:
+    """The plan's AI credit allowance, capped while the org is on a free trial."""
+    base = get_ai_credit_limit(org_plan)
+    if base == 0:
+        return base
+    from src.services.plans.trial import trial_ai_credit_cap
+
+    cap = await trial_ai_credit_cap(db_session, org_id, org_plan)
+    if cap is None:
+        return base
+    return cap if base == -1 else min(base, cap)
+
 
 async def check_ai_credits(
     org_id: int,
@@ -948,7 +1054,7 @@ async def check_ai_credits(
     org_plan = _get_org_plan(org_config)
     r = _get_redis_client()
 
-    base_credits = get_ai_credit_limit(org_plan)
+    base_credits = await _base_ai_credits(org_id, org_plan, db_session)
 
     if base_credits == -1:
         return True
@@ -1026,9 +1132,65 @@ return redis.call("INCRBY", KEYS[1], amount)
 """
 
 
+# The demo org is one shared organization whose credit pool every visitor
+# draws from; without a per-visitor ceiling one visitor can drain it for all.
+DEMO_AI_DAILY_REQUESTS_PER_USER = 20
+_DEMO_AI_DAILY_KEY = "ai_demo_daily:{org_id}:{user_id}:{day}"
+_DEMO_AI_DAILY_TTL_SECONDS = 2 * 24 * 3600
+
+
+async def _enforce_demo_visitor_ai_cap(org_id: int, db_session: AsyncSession) -> None:
+    """Cap each demo visitor at ``DEMO_AI_DAILY_REQUESTS_PER_USER`` AI requests/day.
+
+    The acting user comes from ``enforce_ai_rate_limit``, which every AI route
+    calls first. Calls without one (background jobs) fall through to the org
+    pool. Raises 429 using the shared rate-limit envelope.
+    """
+    from datetime import timezone
+
+    from src.services.demo.guards import is_demo_org
+    from src.services.security.rate_limiting import ai_acting_user
+
+    acting = ai_acting_user.get()
+    if not acting or acting[1] != int(org_id):
+        return
+    if not await is_demo_org(org_id, db_session):
+        return
+
+    user_id = acting[0]
+    r = _get_redis_client()
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    key = _DEMO_AI_DAILY_KEY.format(org_id=org_id, user_id=user_id, day=day)
+    try:
+        count = int(r.incr(key))
+        if count == 1:
+            r.expire(key, _DEMO_AI_DAILY_TTL_SECONDS)
+    except Exception:
+        # Fail closed, like the credit reservation itself.
+        raise HTTPException(
+            status_code=503,
+            detail="AI credit store temporarily unavailable. Please retry.",
+        )
+    if count > DEMO_AI_DAILY_REQUESTS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "RATE_LIMITED",
+                "message": (
+                    f"The demo allows {DEMO_AI_DAILY_REQUESTS_PER_USER} AI requests "
+                    "per visitor per day. Try again tomorrow."
+                ),
+            },
+        )
+
+
 async def _load_org_config_for_ai(org_id: int, db_session: AsyncSession):
-    stmt = select(OrganizationConfig).where(OrganizationConfig.org_id == org_id)
-    return (await db_session.execute(stmt)).scalars().first()
+    # Every metered AI call reads this row three times (the feature gate, the
+    # reservation, the settlement limits), and Atlas again before each model
+    # step: reuse the row the request already loaded instead of a SELECT each.
+    from src.services.orgs.org_config_lookup import get_session_org_config
+
+    return await get_session_org_config(db_session, org_id)
 
 
 async def reserve_ai_credit(
@@ -1058,13 +1220,15 @@ async def reserve_ai_credit(
             detail="AI is not enabled for this organization",
         )
 
+    await _enforce_demo_visitor_ai_cap(org_id, db_session)
+
     # Non-SaaS deployments do not enforce limits but still track usage.
     if _is_non_saas():
         r = _get_redis_client()
         return int(r.incrby(f"ai_credits_used:{org_id}", amount))
 
     org_plan = _get_org_plan(org_config)
-    base_credits = get_ai_credit_limit(org_plan)
+    base_credits = await _base_ai_credits(org_id, org_plan, db_session)
 
     config = org_config.config or {}
     extra = 0
@@ -1076,7 +1240,7 @@ async def reserve_ai_credit(
     if base_credits == 0:
         # The plan grants no base credits, but the org may still have *purchased*
         # AI credit packs (or been granted an override extra_limit). Only reject
-        # when there is genuinely no available capacity — otherwise a paying
+        # when there is genuinely no available capacity, otherwise a paying
         # customer would be denied access to credits they already bought.
         purchased = int(r.get(f"ai_credits_purchased:{org_id}") or 0)
         if extra + purchased <= 0:
@@ -1102,7 +1266,7 @@ async def reserve_ai_credit(
             ],
         )
     except Exception:
-        # Fail closed — prefer quota denial over silent over-use.
+        # Fail closed: prefer quota denial over silent over-use.
         raise HTTPException(
             status_code=503,
             detail="AI credit store temporarily unavailable. Please retry.",
@@ -1116,7 +1280,32 @@ async def reserve_ai_credit(
             detail=f"AI credit limit reached. You have used all {total} credits.",
         )
 
+    if unlimited == "0":
+        await _warn_if_ai_credits_low(r, org_id, db_session, base_credits, extra, int(new_used), int(amount))
     return int(new_used)
+
+
+# Share of the org's credits left at which its admins get a heads-up.
+AI_CREDITS_LOW_RATIO = 0.1
+
+
+async def _warn_if_ai_credits_low(
+    r, org_id: int, db_session: AsyncSession, base: int, extra: int, used: int, amount: int
+) -> None:
+    """Notify the org's admins when this reservation took the balance below 10%
+    of its credits (deduped per day). Never raises."""
+    try:
+        purchased = int(r.get(f"ai_credits_purchased:{org_id}") or 0)
+        total = max(0, int(base)) + int(extra) + purchased
+        remaining = total - used
+        threshold = total * AI_CREDITS_LOW_RATIO
+        if total <= 0 or not (remaining < threshold <= remaining + amount):
+            return
+        from src.services.feature_notifications import notify_ai_credits_low
+
+        await notify_ai_credits_low(db_session, org_id, remaining, total)
+    except Exception:
+        logger.warning("AI credit low check failed for org %s", org_id, exc_info=True)
 
 
 _REFUND_LUA = """
@@ -1127,6 +1316,65 @@ if new_val < 0 then new_val = 0 end
 redis.call("SET", KEYS[1], new_val)
 return new_val
 """
+
+
+# Charge up to ARGV[3] credits, never past the org's total: the settlement of a
+# metered request whose real cost exceeded its reservation. Returns the amount
+# actually charged. ARGV like _ATOMIC_RESERVE_LUA.
+_CHARGE_UP_TO_LUA = """
+local amount = tonumber(ARGV[3])
+if ARGV[4] == "1" then
+    redis.call("INCRBY", KEYS[1], amount)
+    return amount
+end
+local total = tonumber(ARGV[1]) + tonumber(ARGV[2]) + tonumber(redis.call("GET", KEYS[2]) or "0")
+local used = tonumber(redis.call("GET", KEYS[1]) or "0")
+local room = total - used
+if room <= 0 then return 0 end
+if room < amount then amount = room end
+redis.call("INCRBY", KEYS[1], amount)
+return amount
+"""
+
+
+async def ai_credit_limits(org_id: int, db_session: AsyncSession) -> dict:
+    """The org's credit limits as the reservation sees them (for settlement)."""
+    org_config = await _load_org_config_for_ai(org_id, db_session)
+    if org_config is None:
+        return {"base": 0, "extra": 0, "unlimited": True}
+    if _is_non_saas():
+        return {"base": 0, "extra": 0, "unlimited": True}
+    base = await _base_ai_credits(org_id, _get_org_plan(org_config), db_session)
+    config = org_config.config or {}
+    extra = 0
+    if config.get("config_version", "1.0").startswith("2"):
+        extra = config.get("overrides", {}).get("ai", {}).get("extra_limit", 0) or 0
+    return {"base": max(0, base), "extra": int(extra), "unlimited": base == -1}
+
+
+def charge_ai_credit_up_to(org_id: int, amount: int, limits: Optional[dict] = None) -> int:
+    """Charge up to ``amount`` more credits without going past the org's total.
+
+    Used when a metered request settles above its reservation; returns what was
+    actually charged (less than ``amount`` when the org ran out mid-request).
+    Without ``limits`` (see :func:`ai_credit_limits`) nothing is capped.
+    """
+    if amount <= 0:
+        return 0
+    limits = limits or {"base": 0, "extra": 0, "unlimited": True}
+    r = _get_redis_client()
+    script = r.register_script(_CHARGE_UP_TO_LUA)
+    return int(
+        script(
+            keys=[f"ai_credits_used:{org_id}", f"ai_credits_purchased:{org_id}"],
+            args=[
+                str(int(limits.get("base", 0))),
+                str(int(limits.get("extra", 0))),
+                str(int(amount)),
+                "1" if limits.get("unlimited") else "0",
+            ],
+        )
+    )
 
 
 def refund_ai_credit(org_id: int, amount: int = 1) -> int:
@@ -1151,7 +1399,7 @@ def add_ai_credits(org_id: int, amount: int) -> int:
 
 
 def set_ai_credits(org_id: int, amount: int) -> int:
-    """Set purchased AI credits to an absolute value (superadmin-only operation)."""
+    """Set purchased AI credits to an absolute value (backoffice-only operation)."""
     r = _get_redis_client()
     r.set(f"ai_credits_purchased:{org_id}", amount)
     return amount
@@ -1170,8 +1418,7 @@ async def get_ai_credits_summary(org_id: int, db_session: AsyncSession) -> dict:
     Uses a single Redis connection and pipelines the key fetches to minimize
     round-trips (purchased + used credits fetched in one call).
     """
-    statement = select(OrganizationConfig).where(OrganizationConfig.org_id == org_id)
-    org_config = (await db_session.execute(statement)).scalars().first()
+    org_config = await get_session_org_config(db_session, org_id)
 
     if org_config is None:
         return {"error": "Organization has no config"}
@@ -1193,7 +1440,7 @@ async def get_ai_credits_summary(org_id: int, db_session: AsyncSession) -> dict:
             "remaining_credits": "unlimited",
         }
 
-    base_credits = get_ai_credit_limit(org_plan)
+    base_credits = await _base_ai_credits(org_id, org_plan, db_session)
 
     config = org_config.config or {}
     extra = 0

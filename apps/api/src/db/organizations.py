@@ -8,7 +8,7 @@ from src.db.usergroups import UserGroupRead
 from src.db.organization_config import OrganizationConfig
 
 if TYPE_CHECKING:
-    from src.db.users import UserRead
+    from src.db.users import OrgMemberUserRead
 
 
 class OrganizationBase(SQLModel):
@@ -33,6 +33,10 @@ class Organization(OrganizationBase, table=True):
     org_uuid: str = Field(default="", unique=True)
     slug: str = Field(unique=True, index=True)  # Override to add unique constraint
     explore: Optional[bool] = Field(default=False, index=True)  # Override to add index
+    # Marks the shared, auto-refreshing demo organization. Indexed because it
+    # is a filter on org-wide scans (billing overage, nudge eligibility,
+    # explore, the free-org cap) rather than a per-row lookup.
+    is_demo: bool = Field(default=False, index=True)
     creation_date: str = ""
     update_date: str = ""
 
@@ -62,21 +66,37 @@ class OrganizationCreate(OrganizationBase):
 class OrganizationRead(OrganizationBase):
     id: int
     org_uuid: str
+    # Optional on the read model: the public org reads null it for anyone
+    # without the organizations update right (it defaults to the creator's
+    # personal address). See services/orgs/orgs.py.
+    email: Optional[str] = None
     config: Optional[OrganizationConfig | dict] = None
+    # Deliberately on Read and not on OrganizationBase: if it lived on the base
+    # it would be inherited by OrganizationCreate/Update and a client could
+    # declare its own org a demo, which would exempt it from the free-org cap
+    # and from active-user billing.
+    is_demo: bool = False
     creation_date: str
     update_date: str
 
 
 class OrganizationUser(BaseModel):
-    user: "UserRead"
+    # Org-scoped member view: never the full UserRead (no is_backoffice_staff, and
+    # extra_metadata limited to the viewing org's signup fields).
+    user: "OrgMemberUserRead"
     role: RoleRead
     usergroups: List[UserGroupRead] = []
     joined_at: Optional[str] = None
+    # Active-user billing (current UTC month): distinct days seen + active flag.
+    visit_days: int = 0
+    is_active: bool = False
+    # People data (manager, department, title) when the org keeps it.
+    profile: Optional[dict] = None
 
 
 # Rebuild models to resolve forward references after all classes are defined
 def rebuild_models():
-    from src.db.users import UserRead  # noqa: F401
+    from src.db.users import OrgMemberUserRead  # noqa: F401
     OrganizationUser.model_rebuild()
 
 rebuild_models()

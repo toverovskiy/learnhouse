@@ -1,53 +1,27 @@
 'use client'
 
-import React, { Suspense, lazy, useState, useEffect, useRef, useCallback } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'next/navigation'
 import { getLEARNHOUSE_DOMAIN_VAL, getLEARNHOUSE_HTTP_PROTOCOL_VAL } from '@services/config/config'
 import Image from 'next/image'
-import { CourseContext, CourseDispatchContext } from '@components/Contexts/CourseContext'
 import { useActivity } from '@/hooks/queries/useActivity'
 import { useCourseMeta } from '@/hooks/queries/useCourses'
-
-const Canva = lazy(() => import('@components/Objects/Activities/DynamicCanva/DynamicCanva'))
-const VideoActivity = lazy(() => import('@components/Objects/Activities/Video/Video'))
-const DocumentPdfActivity = lazy(() => import('@components/Objects/Activities/DocumentPdf/DocumentPdf'))
-const MarkdownActivity = lazy(() => import('@components/Objects/Activities/Markdown/MarkdownActivity'))
-const EmbedActivity = lazy(() => import('@components/Objects/Activities/Embed/EmbedActivity'))
-
-// Minimal course context for embed — courseStructure must be populated
-// so that block components (Image, Video, Audio, PDF) can resolve media URLs.
-function EmbedCourseProvider({ children, course }: { children: React.ReactNode; course: any }) {
-  const minimalState = {
-    courseStructure: course,
-    courseOrder: null,
-    pendingChanges: {},
-    unsyncedChanges: {},
-    isSaved: true,
-    isLoading: false,
-    isSaving: false,
-    saveError: null,
-    withUnpublishedActivities: false,
-    lastSyncedAt: null,
-  }
-
-  return (
-    <CourseContext.Provider value={minimalState}>
-      <CourseDispatchContext.Provider value={() => {}}>
-        {children}
-      </CourseDispatchContext.Provider>
-    </CourseContext.Provider>
-  )
-}
+import { useShowLearnHouseBranding } from '@components/Hooks/useLearnHouseBranding'
+import { useContentLanguage } from '@/hooks/useContentLanguage'
+import { TranslationFallbackNotice, contentLangProps } from '@components/Objects/Courses/ContentLanguage/ContentLanguage'
+import { servedLocale, showsTranslationFallback } from '@/lib/contentLanguage'
+import { normalizeRequest } from '@components/Objects/Activities/BlockTheme/blockTheme'
+import ActivityRenderer, { RENDERABLE_ACTIVITY_TYPES } from '@components/Objects/Activities/ActivityRenderer/ActivityRenderer'
+import { parseEmbedOptions } from '@/lib/embed/protocol'
+import { SUPPORTED_LANGUAGES } from '@/lib/i18n'
+import { useEmbedBridge, useEmbedUnavailable } from '@/lib/embed/useEmbedBridge'
 
 interface EmbedActivityClientProps {
   activityId: string
   courseuuid: string
   orgslug: string
-  bgcolor: string | null
 }
-
-const EMBEDDABLE_TYPES = ['TYPE_DYNAMIC', 'TYPE_VIDEO', 'TYPE_DOCUMENT']
 
 // Returns a selector for the DOM element that signals content is ready.
 function getReadySelector(activityType: string, activitySubType?: string): string {
@@ -103,7 +77,7 @@ function useContentReady(activityType: string, activitySubType?: string) {
 
     observer.observe(el, { childList: true, subtree: true })
 
-    // Safety timeout — always reveal after 1.5s regardless
+    // Safety timeout: always reveal after 1.5s regardless
     const timeout = setTimeout(() => {
       setReady(true)
       observer.disconnect()
@@ -118,25 +92,44 @@ function useContentReady(activityType: string, activitySubType?: string) {
   return { ready, containerRef }
 }
 
-function EmbedActivityClient({ activityId, courseuuid, orgslug, bgcolor }: EmbedActivityClientProps) {
+function EmbedActivityClient({ activityId, courseuuid, orgslug }: EmbedActivityClientProps) {
   const { t } = useTranslation()
   const searchParams = useSearchParams()
-  const showLearnHouseLogo = searchParams.get('showlearnhouselogo') !== 'false'
-  const textColor = searchParams.get('textcolor')
+  const options = parseEmbedOptions(searchParams, SUPPORTED_LANGUAGES)
+  const showBranding = useShowLearnHouseBranding()
+  const showLearnHouseLogo = showBranding && options.showLogo
+  const endRef = useRef<HTMLDivElement>(null)
+  // ?theme=light|dark forces the block theme; anything else follows bgcolor.
+  const blockTheme = normalizeRequest(searchParams.get('theme'))
 
-  const { data: activity, isLoading: activityLoading } = useActivity(activityId)
-  const { data: course, isLoading: courseLoading } = useCourseMeta(courseuuid)
+  // Same content language resolution as the course pages (`?lang=` on the
+  // embed URL, remembered choice, UI language, browser).
+  const contentLang = useContentLanguage()
+  const langOpts = { lang: contentLang.lang || undefined, enabled: contentLang.ready }
+  const { data: activity, isLoading: activityLoading } = useActivity(activityId, langOpts)
+  const { data: course, isLoading: courseLoading } = useCourseMeta(courseuuid, langOpts)
 
-  const isLoading = activityLoading || courseLoading
+  const isLoading = activityLoading || courseLoading || (!contentLang.ready && !activity)
   const { ready, containerRef } = useContentReady(
     activity?.activity_type ?? '',
     activity?.activity_sub_type,
   )
+  useEmbedBridge({ activityId, ready, containerRef, endRef })
+
+  const unavailable =
+    !isLoading &&
+    (!activity ||
+      activity.detail === 'Not Found' ||
+      !course ||
+      course.detail === 'Not Found' ||
+      !activity.published ||
+      !RENDERABLE_ACTIVITY_TYPES.includes(activity.activity_type))
+  useEmbedUnavailable(activityId, unavailable)
 
   const getActivityUrl = () => {
     const cleanCourseUuid = (course?.course_uuid ?? courseuuid).replace('course_', '')
     const path = `/course/${cleanCourseUuid}/activity/${activityId}`
-    // Always build an absolute org URL — the embed may be served from the main app domain
+    // Always build an absolute org URL: the embed may be served from the main app domain
     // (e.g. app.learnhouse.io), so a relative path would resolve to the wrong host.
     if (typeof window !== 'undefined' && orgslug) {
       const domain = getLEARNHOUSE_DOMAIN_VAL()
@@ -160,21 +153,23 @@ function EmbedActivityClient({ activityId, courseuuid, orgslug, bgcolor }: Embed
     return null
   }
 
-  const isEmbeddable = EMBEDDABLE_TYPES.includes(activity.activity_type)
+  const isEmbeddable = RENDERABLE_ACTIVITY_TYPES.includes(activity.activity_type)
 
   if (!isEmbeddable) {
     return (
       <div className="min-h-screen bg-gray-100 flex flex-col items-center justify-center p-8">
         <div className="bg-white rounded-2xl nice-shadow p-8 max-w-md w-full text-center">
-          <div className="mb-6">
-            <Image
-              src="/learnhouse_bigicon.png"
-              alt="LearnHouse"
-              width={64}
-              height={64}
-              className="mx-auto"
-            />
-          </div>
+          {showBranding && (
+            <div className="mb-6">
+              <Image
+                src="/learnhouse_bigicon.png"
+                alt="LearnHouse"
+                width={64}
+                height={64}
+                className="mx-auto"
+              />
+            </div>
+          )}
           <h1 className="text-xl font-bold text-gray-900 mb-2">
             {t('embed.not_supported_title')}
           </h1>
@@ -198,67 +193,32 @@ function EmbedActivityClient({ activityId, courseuuid, orgslug, bgcolor }: Embed
   const defaultBg = activity.activity_type === 'TYPE_DYNAMIC' ? '#ffffff' : '#09090b'
 
   const customStyles: React.CSSProperties = {
-    backgroundColor: bgcolor ?? defaultBg,
+    backgroundColor: options.bgcolor ?? defaultBg,
     // Prevent browser auto-dark-mode from inverting text inside the embed container
     colorScheme: 'light',
-    ...(textColor
-      ? { color: `#${textColor}` }
+    ...(options.textcolor
+      ? { color: options.textcolor }
       : activity.activity_type === 'TYPE_DYNAMIC'
         ? { color: '#000000' }
         : {}),
-  }
-
-  const renderActivityContent = () => {
-    switch (activity.activity_type) {
-      case 'TYPE_DYNAMIC':
-        if (activity.activity_sub_type === 'SUBTYPE_DYNAMIC_MARKDOWN') {
-          return (
-            <Suspense fallback={null}>
-              <MarkdownActivity activity={activity} style={customStyles} />
-            </Suspense>
-          )
-        }
-        if (activity.activity_sub_type === 'SUBTYPE_DYNAMIC_EMBED') {
-          return (
-            <Suspense fallback={null}>
-              <EmbedActivity activity={activity} style={customStyles} />
-            </Suspense>
-          )
-        }
-        return (
-          <EmbedCourseProvider course={course}>
-            <Suspense fallback={null}>
-              <Canva content={activity.content} activity={activity} hideTableOfContents courseUuid={course?.course_uuid} orgUuid={course?.org_uuid} />
-            </Suspense>
-          </EmbedCourseProvider>
-        )
-      case 'TYPE_VIDEO':
-        return (
-          <Suspense fallback={null}>
-            <VideoActivity activity={activity} course={course} />
-          </Suspense>
-        )
-      case 'TYPE_DOCUMENT':
-        return (
-          <Suspense fallback={null}>
-            <DocumentPdfActivity activity={activity} course={course} />
-          </Suspense>
-        )
-      default:
-        return null
-    }
   }
 
   return (
     <div className="min-h-screen relative" style={customStyles}>
       <div
         ref={containerRef}
+        {...(activity.locale ? contentLangProps(activity.locale) : {})}
         style={{
           opacity: ready ? 1 : 0,
           transition: 'opacity 0.15s ease-in',
         }}
       >
-        {renderActivityContent()}
+        {showsTranslationFallback(activity, course) && (
+          <TranslationFallbackNotice locale={servedLocale(course)} className="m-3" />
+        )}
+        <ActivityRenderer activity={activity} course={course} style={customStyles} theme={blockTheme} />
+        {/* Reaching this marks the activity complete for the host page. */}
+        <div ref={endRef} aria-hidden style={{ height: 1 }} />
       </div>
       {showLearnHouseLogo && ready && <PoweredByBadge activityUrl={getActivityUrl()} />}
     </div>
@@ -271,7 +231,7 @@ function PoweredByBadge({ activityUrl }: { activityUrl: string }) {
   }
 
   return (
-    <div className="fixed bottom-4 right-4 z-50">
+    <div className="fixed bottom-4 end-4 z-50">
       <button
         onClick={handleClick}
         className="bg-white/80 backdrop-blur-lg rounded-2xl p-2 light-shadow block cursor-pointer"

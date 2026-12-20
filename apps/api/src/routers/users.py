@@ -2,7 +2,7 @@ import json
 import logging
 from typing import Literal, List, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, Query
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.redis import get_redis_client as _get_redis_pool_client
 from src.services.users.password_reset import (
@@ -14,9 +14,11 @@ from src.services.users.password_reset import (
 from src.services.security.rate_limiting import (
     check_password_reset_rate_limit,
     check_invite_acceptance_rate_limit,
+    check_signup_rate_limit,
 )
 from src.services.orgs.orgs import get_org_join_mechanism
 from src.security.auth import get_current_user, get_authenticated_user
+from src.security.session_context import refuse_lms_session
 from src.core.events.database import get_db_session
 from src.db.courses.courses import CourseRead
 
@@ -29,6 +31,8 @@ from src.db.users import (
     UserSession,
     UserUpdate,
     UserUpdatePassword,
+    UserPreferences,
+    UserPreferencesUpdate,
 )
 from src.services.users.users import (
     authorize_user_action,
@@ -45,10 +49,27 @@ from src.services.users.users import (
     update_user_password,
 )
 from src.services.courses.courses import get_user_courses
+from src.services.users.preferences import get_user_preferences, update_user_preferences
 
 _get_redis_client = _get_redis_pool_client
 
 logger = logging.getLogger(__name__)
+
+
+def _enforce_signup_rate_limit(request: Request) -> None:
+    # Plain-string ``detail`` and ``Retry-After``, like the invite limiter.
+    is_allowed, retry_after = check_signup_rate_limit(request)
+    if not is_allowed:
+        minutes = max(1, retry_after // 60)
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Too many signups from this address. Please try again in about "
+                f"{minutes} minute{'s' if minutes != 1 else ''}."
+            ),
+            headers={"Retry-After": str(retry_after)},
+        )
+
 
 router = APIRouter()
 
@@ -125,6 +146,19 @@ async def api_get_current_user_session(
     """
     Get current user session (cached for 10 minutes).
     """
+    from src.security.impersonation import current_impersonation
+
+    impersonation = current_impersonation()
+    if impersonation is not None and impersonation.verified:
+        # Never cached: the same user's own session must not pick this up, and
+        # the org scope of an impersonation already narrows the roles here.
+        session = await get_user_session(request, db_session, current_user)
+        from src.core.ee_hooks import get_ee_hooks
+
+        describe = getattr(get_ee_hooks(), "describe_impersonation", None)
+        session.impersonation = await describe(db_session, impersonation) if describe else None
+        return session
+
     if not isinstance(current_user, AnonymousUser):
         cached = _get_session_cache(current_user.id)
         if cached:
@@ -162,15 +196,37 @@ async def api_get_authorization_status(
     )
 
 
+async def _enforce_password_signup_allowed(db_session: AsyncSession, org_id: int) -> None:
+    """Refuse a password signup into an org that doesn't accept password sign-in.
+
+    Same gate the login endpoint applies, one step earlier: without it the org's
+    own signup page would happily mint accounts that its policy then refuses.
+    """
+    from src.security.session_context import AUTH_METHOD_PASSWORD
+    from src.services.orgs.auth_policy import enforce_login_auth_method
+
+    await enforce_login_auth_method(db_session, org_id, AUTH_METHOD_PASSWORD)
+
+
+class UserSignupRead(UserRead):
+    # The account was created without the membership: an invitation to the
+    # org waits for the email to be verified, then applies.
+    invitation_pending: bool = False
+
+
 @router.post(
     "/{org_id}",
-    response_model=UserRead,
+    response_model=UserSignupRead,
     tags=["users"],
     summary="Create user in organization",
-    description="Create a user and attach them to the given organization. Rejected if the organization is invite-only — use the invite-code endpoint instead.",
+    description=(
+        "Create a user and attach them to the given organization. On an invite-only organization the "
+        "address must have a pending invitation: the account is then created on its own "
+        "(`invitation_pending: true`) and the invitation applies once the email is verified."
+    ),
     responses={
-        200: {"description": "User created and attached to the organization.", "model": UserRead},
-        403: {"description": "Organization is invite-only; an invite code is required"},
+        200: {"description": "User created (and attached to the organization unless `invitation_pending`).", "model": UserSignupRead},
+        403: {"description": "Organization is invite-only and the address has no invitation"},
     },
 )
 async def api_create_user_with_orgid(
@@ -180,22 +236,38 @@ async def api_create_user_with_orgid(
     current_user: PublicUser = Depends(get_current_user),
     user_object: UserCreate,
     org_id: int,
-) -> UserRead:
+    next: Optional[str] = Query(default=None, max_length=512, description="Page to land on after verifying the email (relative path)."),
+) -> UserSignupRead:
     """
     Create User with Org ID
     """
+    _enforce_signup_rate_limit(request)
+    # An org that has turned email+password off must not hand out password
+    # accounts for itself; they could never be used to sign in to it.
+    await _enforce_password_signup_allowed(db_session, org_id)
 
     # TODO(fix) : This is temporary, logic should be moved to service
     if (
         await get_org_join_mechanism(request, org_id, current_user, db_session)
         == "inviteOnly"
     ):
-        raise HTTPException(
-            status_code=403,
-            detail="You need an invite to join this organization",
+        from src.db.organizations import Organization
+        from src.services.orgs.invitations.apply import has_pending_invite
+
+        org = await db_session.get(Organization, org_id)
+        if org is None or not await has_pending_invite(db_session, user_object.email, org):
+            raise HTTPException(
+                status_code=403,
+                detail="You need an invite to join this organization",
+            )
+        # Invited: the account comes first, the membership once the email is
+        # verified (anyone can type an invited address).
+        user = await create_user_without_org(
+            request, db_session, current_user, user_object, next_path=next, invited_org_id=org_id
         )
-    else:
-        return await create_user(request, db_session, current_user, user_object, org_id)
+        return UserSignupRead(**user.model_dump(), invitation_pending=True)
+    user = await create_user(request, db_session, current_user, user_object, org_id, next_path=next)
+    return UserSignupRead(**user.model_dump())
 
 
 @router.post(
@@ -203,10 +275,10 @@ async def api_create_user_with_orgid(
     response_model=UserRead,
     tags=["users"],
     summary="Create user with invite code",
-    description="Create a user and attach them to the given organization using an invite code. Only valid when the organization is configured as invite-only.",
+    description="Create a user and attach them to the given organization using an invite code, which applies its role, user groups and courses (open or invite-only organizations).",
     responses={
         200: {"description": "User created and attached via invite code.", "model": UserRead},
-        403: {"description": "Organization does not require an invite code"},
+        400: {"description": "Invite code is incorrect"},
     },
 )
 async def api_create_user_with_orgid_and_invite(
@@ -217,10 +289,14 @@ async def api_create_user_with_orgid_and_invite(
     user_object: UserCreate,
     invite_code: str,
     org_id: int,
+    next: Optional[str] = Query(default=None, max_length=512, description="Page to land on after verifying the email (relative path)."),
 ) -> UserRead:
     """
     Create User with Org ID and invite code
     """
+    _enforce_signup_rate_limit(request)
+    await _enforce_password_signup_allowed(db_session, org_id)
+
     # Throttle invite-code guessing per IP+org. ``detail`` is a plain string
     # so the frontend's generic error path renders it as-is.
     is_allowed, retry_after = check_invite_acceptance_rate_limit(request, org_id)
@@ -236,19 +312,11 @@ async def api_create_user_with_orgid_and_invite(
             headers={"Retry-After": str(retry_after)},
         )
 
-    # TODO: This is temporary, logic should be moved to service
-    if (
-        await get_org_join_mechanism(request, org_id, current_user, db_session)
-        == "inviteOnly"
-    ):
-        return await create_user_with_invite(
-            request, db_session, current_user, user_object, org_id, invite_code
-        )
-    else:
-        raise HTTPException(
-            status_code=403,
-            detail="This organization does not require an invite code",
-        )
+    # An open org needs no code to join, but one followed from a code link
+    # still carries its role, groups and courses (and counts the use).
+    return await create_user_with_invite(
+        request, db_session, current_user, user_object, org_id, invite_code, next_path=next
+    )
 
 
 @router.post(
@@ -268,11 +336,13 @@ async def api_create_user_without_org(
     db_session: AsyncSession = Depends(get_db_session),
     current_user: PublicUser = Depends(get_current_user),
     user_object: UserCreate,
+    next: Optional[str] = Query(default=None, max_length=512, description="Page to land on after verifying the email (relative path)."),
 ) -> UserRead:
     """
     Create User
     """
-    return await create_user_without_org(request, db_session, current_user, user_object)
+    _enforce_signup_rate_limit(request)
+    return await create_user_without_org(request, db_session, current_user, user_object, next_path=next)
 
 
 @router.get(
@@ -280,7 +350,7 @@ async def api_create_user_without_org(
     response_model=UserReadPublic,
     tags=["users"],
     summary="Get user by ID",
-    description="Get a user by numeric ID. Requires authentication to prevent user enumeration attacks. Sensitive fields (`is_superadmin`, `signup_method`) are excluded.",
+    description="Get a user by numeric ID. Requires authentication to prevent user enumeration attacks. Sensitive fields (`is_backoffice_staff`, `signup_method`) are excluded.",
     responses={
         200: {"description": "Public view of the user.", "model": UserReadPublic},
         401: {"description": "Authentication required"},
@@ -298,7 +368,7 @@ async def api_get_user_by_id(
 
     SECURITY: Requires authentication to prevent user enumeration attacks.
     Anonymous users cannot access this endpoint.
-    Returns a restricted view — sensitive fields (is_superadmin, signup_method) are excluded.
+    Returns a restricted view: sensitive fields (is_backoffice_staff, signup_method) are excluded.
     """
     return await read_user_by_id(request, db_session, current_user, user_id)
 
@@ -308,7 +378,7 @@ async def api_get_user_by_id(
     response_model=UserReadPublic,
     tags=["users"],
     summary="Get user by UUID",
-    description="Get a user by UUID. Requires authentication to prevent user enumeration attacks. Sensitive fields (`is_superadmin`, `signup_method`) are excluded.",
+    description="Get a user by UUID. Requires authentication to prevent user enumeration attacks. Sensitive fields (`is_backoffice_staff`, `signup_method`) are excluded.",
     responses={
         200: {"description": "Public view of the user.", "model": UserReadPublic},
         401: {"description": "Authentication required"},
@@ -325,7 +395,7 @@ async def api_get_user_by_uuid(
     Get User by UUID.
 
     SECURITY: Requires authentication to prevent user enumeration attacks.
-    Returns a restricted view — sensitive fields (is_superadmin, signup_method) are excluded.
+    Returns a restricted view: sensitive fields (is_backoffice_staff, signup_method) are excluded.
     """
     return await read_user_by_uuid(request, db_session, current_user, user_uuid)
 
@@ -335,7 +405,7 @@ async def api_get_user_by_uuid(
     response_model=UserReadPublic,
     tags=["users"],
     summary="Get user by username",
-    description="Get a user by username. Requires authentication to prevent username enumeration attacks. Sensitive fields (`is_superadmin`, `signup_method`) are excluded.",
+    description="Get a user by username. Requires authentication to prevent username enumeration attacks. Sensitive fields (`is_backoffice_staff`, `signup_method`) are excluded.",
     responses={
         200: {"description": "Public view of the user.", "model": UserReadPublic},
         401: {"description": "Authentication required"},
@@ -352,9 +422,59 @@ async def api_get_user_by_username(
     Get User by Username.
 
     SECURITY: Requires authentication to prevent username enumeration attacks.
-    Returns a restricted view — sensitive fields (is_superadmin, signup_method) are excluded.
+    Returns a restricted view: sensitive fields (is_backoffice_staff, signup_method) are excluded.
     """
     return await read_user_by_username(request, db_session, current_user, username)
+
+
+def _require_person(current_user) -> None:
+    """Preferences belong to a person: API tokens have no account to keep them on."""
+    if not isinstance(current_user, PublicUser):
+        raise HTTPException(status_code=403, detail="Preferences need a signed-in user")
+
+
+@router.get(
+    "/me/preferences",
+    response_model=UserPreferences,
+    tags=["users"],
+    summary="Get my interface preferences",
+    description="Return the signed-in user's interface preferences (for now, the color theme). Unset fields are null.",
+    responses={
+        200: {"description": "The current user's preferences.", "model": UserPreferences},
+        401: {"description": "Not signed in"},
+    },
+)
+async def api_get_my_preferences(
+    *,
+    db_session: AsyncSession = Depends(get_db_session),
+    current_user: PublicUser = Depends(get_authenticated_user),
+) -> UserPreferences:
+    _require_person(current_user)
+    return await get_user_preferences(db_session, current_user)
+
+
+@router.put(
+    "/me/preferences",
+    response_model=UserPreferences,
+    tags=["users"],
+    summary="Update my interface preferences",
+    description="Change the signed-in user's interface preferences. Only the fields sent are changed. Invalidates the cached session so the next session read carries the new values.",
+    responses={
+        200: {"description": "The preferences after the update.", "model": UserPreferences},
+        401: {"description": "Not signed in"},
+        422: {"description": "Unknown theme value"},
+    },
+)
+async def api_update_my_preferences(
+    *,
+    db_session: AsyncSession = Depends(get_db_session),
+    current_user: PublicUser = Depends(get_authenticated_user),
+    preferences: UserPreferencesUpdate,
+) -> UserPreferences:
+    _require_person(current_user)
+    result = await update_user_preferences(db_session, current_user, preferences)
+    _invalidate_session_cache(current_user.id)
+    return result
 
 
 @router.put(
@@ -381,6 +501,7 @@ async def api_update_user(
     """
     Update User
     """
+    refuse_lms_session()
     result = await update_user(request, db_session, user_id, current_user, user_object)
     _invalidate_session_cache(user_id)
     return result
@@ -411,6 +532,7 @@ async def api_update_avatar_user(
     SECURITY: Users can only update their own avatar.
     The user_id in the URL must match the authenticated user's ID.
     """
+    refuse_lms_session()
     # SECURITY: IDOR protection - verify user can only update their own avatar
     if current_user.id != user_id:
         raise HTTPException(
@@ -448,6 +570,7 @@ async def api_update_user_password(
     """
     Update User Password
     """
+    refuse_lms_session()
     return await update_user_password(request, db_session, current_user, user_id, form)
 
 
@@ -559,7 +682,7 @@ async def api_send_password_reset_email_v2(
     # Rate limit: 5 attempts per 5 minutes per email. Without this an attacker
     # can spam reset-code emails to any address (email bombing) and probe for
     # registered accounts. Mirrors the platform send endpoint.
-    is_allowed, retry_after = check_password_reset_rate_limit(body.email)
+    is_allowed, retry_after = check_password_reset_rate_limit(body.email, action="send")
     if not is_allowed:
         raise HTTPException(
             status_code=429,
@@ -591,7 +714,7 @@ async def api_send_password_reset_email(
 ):
     # Rate limit: 5 attempts per 5 minutes per email (email bombing / account
     # probing protection), matching the body-based and platform variants.
-    is_allowed, retry_after = check_password_reset_rate_limit(email)
+    is_allowed, retry_after = check_password_reset_rate_limit(email, action="send")
     if not is_allowed:
         raise HTTPException(
             status_code=429,
@@ -610,6 +733,9 @@ class PlatformResetPasswordRequest(BaseModel):
 
 class SendPlatformResetCodeRequest(BaseModel):
     email: EmailStr
+    # Page to land on after resetting (relative path, validated server-side),
+    # such as the invitation the person was accepting.
+    next: Optional[str] = Field(default=None, max_length=512)
 
 
 @router.post(
@@ -629,14 +755,14 @@ async def api_send_password_reset_email_platform_v2(
     current_user: PublicUser = Depends(get_current_user),
     body: SendPlatformResetCodeRequest,
 ):
-    is_allowed, retry_after = check_password_reset_rate_limit(body.email)
+    is_allowed, retry_after = check_password_reset_rate_limit(body.email, action="send")
     if not is_allowed:
         raise HTTPException(
             status_code=429,
             detail=f"Too many password reset attempts. Please try again in {retry_after // 60} minutes.",
         )
     return await send_reset_password_code_platform(
-        request, db_session, current_user, body.email
+        request, db_session, current_user, body.email, next_path=body.next
     )
 
 
@@ -658,7 +784,7 @@ async def api_send_password_reset_email_platform(
     current_user: PublicUser = Depends(get_current_user),
     email: EmailStr,
 ):
-    is_allowed, retry_after = check_password_reset_rate_limit(email)
+    is_allowed, retry_after = check_password_reset_rate_limit(email, action="send")
     if not is_allowed:
         raise HTTPException(
             status_code=429,
@@ -752,6 +878,7 @@ async def api_delete_user(
     """
     Delete User
     """
+    refuse_lms_session()
     result = await delete_user_by_id(request, db_session, current_user, user_id)
     _invalidate_session_cache(user_id)
     return result

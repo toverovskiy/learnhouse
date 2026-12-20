@@ -21,8 +21,7 @@ import { useLHSession } from '@components/Contexts/LHSessionContext'
 import toast from 'react-hot-toast'
 import { useFormik } from 'formik'
 import * as Yup from 'yup'
-import { UploadCloud, Image as ImageIcon } from 'lucide-react'
-import UnsplashImagePicker from "@components/Dashboard/Pages/Course/EditCourseGeneral/UnsplashImagePicker"
+import { UploadCloud } from 'lucide-react'
 import AIImageButton from '@components/Objects/AI/AIImageButton'
 import FormTagInput from "@components/Objects/StyledElements/Form/TagInput"
 import { useTranslation } from "react-i18next"
@@ -35,7 +34,6 @@ function CreatePodcastModal({ closeModal, orgslug }: any) {
   const { track } = useLHAnalytics('learner')
   const { handlePlanLimit } = useUpgradeModal()
   const [orgId, setOrgId] = React.useState(null) as any
-  const [showUnsplashPicker, setShowUnsplashPicker] = React.useState(false)
   const [isUploading, setIsUploading] = React.useState(false)
 
   const validationSchema = Yup.object().shape({
@@ -134,15 +132,15 @@ function CreatePodcastModal({ closeModal, orgslug }: any) {
     }
   }
 
-  const handleUnsplashSelect = async (imageUrl: string) => {
+  const handleRemoteImageSelect = async (imageUrl: string) => {
     setIsUploading(true)
     try {
       const response = await fetch(imageUrl)
       const blob = await response.blob()
-      const file = new File([blob], 'unsplash_image.jpg', { type: 'image/jpeg' })
+      const file = new File([blob], 'ai_image.jpg', { type: 'image/jpeg' })
       formik.setFieldValue('thumbnail', file)
     } catch (_error) {
-      toast.error('Failed to load image from Unsplash')
+      toast.error(t('podcasts.modals.create.generated_image_failed'))
     }
     setIsUploading(false)
   }
@@ -197,7 +195,7 @@ function CreatePodcastModal({ closeModal, orgslug }: any) {
               ) : (
                 <img
                   src="/empty_thumbnail.png"
-                  className="shadow-sm w-[200px] h-[100px] rounded-md bg-gray-200"
+                  className="shadow-sm w-[200px] h-[100px] rounded-md bg-gray-200 object-cover"
                 />
               )}
               <div className="flex justify-center items-center space-x-2">
@@ -213,19 +211,11 @@ function CreatePodcastModal({ closeModal, orgslug }: any) {
                   className="font-bold antialiased items-center text-gray text-sm rounded-md px-4 mt-6 flex"
                   onClick={() => document.getElementById('fileInput')?.click()}
                 >
-                  <UploadCloud size={16} className="mr-2" />
+                  <UploadCloud size={16} className="me-2" />
                   <span>{t('courses.upload_image')}</span>
                 </button>
-                <button
-                  type="button"
-                  className="font-bold antialiased items-center text-gray text-sm rounded-md px-4 mt-6 flex"
-                  onClick={() => setShowUnsplashPicker(true)}
-                >
-                  <ImageIcon size={16} className="mr-2" />
-                  <span>{t('courses.choose_from_gallery')}</span>
-                </button>
                 <AIImageButton
-                  onSelect={handleUnsplashSelect}
+                  onSelect={handleRemoteImageSelect}
                   onSelectFile={handleAIImageFile}
                   className="font-bold antialiased items-center text-gray text-sm rounded-md px-4 mt-6 flex gap-2"
                 />
@@ -284,13 +274,6 @@ function CreatePodcastModal({ closeModal, orgslug }: any) {
           )}
         </button>
       </div>
-
-      {showUnsplashPicker && (
-        <UnsplashImagePicker
-          onSelect={handleUnsplashSelect}
-          onClose={() => setShowUnsplashPicker(false)}
-        />
-      )}
     </FormLayout>
   )
 }

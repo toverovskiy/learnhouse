@@ -1,15 +1,22 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
+import { useTranslation } from 'react-i18next';
 import { useLHSession } from '@components/Contexts/LHSessionContext';
 import { useOrg } from '@components/Contexts/OrgContext';
 import { getUserCertificates } from '@services/courses/certifications';
+import { useContentLanguage } from '@/hooks/useContentLanguage'
 import CertificatePreview from '@components/Dashboard/Pages/Course/EditCourseCertification/CertificatePreview';
 import { ArrowLeft, Download, Share2, Copy, Check } from 'lucide-react';
 import Link from 'next/link';
 import { getUriWithOrg } from '@services/config/config';
 import { useLHAnalytics, useTrackView, AnalyticsEvent } from '@services/analytics';
+import {
+  CERTIFICATE_CAPTURE_WIDTH,
+  certificateFileName,
+  downloadCertificateNodeAsPdf,
+} from '@services/courses/certificateDownload';
 
 interface CertificatePageProps {
   orgslug: string;
@@ -18,15 +25,21 @@ interface CertificatePageProps {
 }
 
 const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qrCodeLink }) => {
+  const { t } = useTranslation();
   const session = useLHSession() as any;
   const org = useOrg() as any;
   const [userCertificate, setUserCertificate] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [linkCopied, setLinkCopied] = useState(false);
+  const certificateCaptureRef = useRef<HTMLDivElement>(null);
   const { track } = useLHAnalytics('learner');
 
-  useTrackView(AnalyticsEvent.CertificateViewed, {}, !!userCertificate);
+  useTrackView(
+    AnalyticsEvent.CertificateViewed,
+    { certificate_uuid: userCertificate?.certificate_user?.user_certification_uuid, source: 'owner' },
+    !!userCertificate,
+  );
 
   // Recipient's display name for the certificate. Falls back through
   // full name -> username -> the session user, and is empty when unknown so
@@ -41,12 +54,14 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
     return sessionFull || s?.username || '';
   };
   const learnerName = getLearnerName();
+  // Course name in the learner's content language when a translation is published.
+  const contentLang = useContentLanguage();
 
   // Fetch user certificate
   useEffect(() => {
     const fetchCertificate = async () => {
       if (!session?.data?.tokens?.access_token) {
-        setError('Authentication required to view certificate');
+        setError(t('certificate.user_page.auth_required'));
         setIsLoading(false);
         return;
       }
@@ -60,314 +75,76 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
         const result = await getUserCertificates(
           `course_${cleanCourseId}`,
           org.id,
-          session.data.tokens.access_token
+          session.data.tokens.access_token,
+          contentLang.lang || undefined
         );
 
         if (result.success && result.data && result.data.length > 0) {
           setUserCertificate(result.data[0]);
         } else {
-          setError('No certificate found for this course');
+          setError(t('certificate.user_page.not_found'));
         }
       } catch (error) {
         console.error('Error fetching certificate:', error);
-        setError('Failed to load certificate. Please try again later.');
+        setError(t('certificate.user_page.load_failed'));
       } finally {
         setIsLoading(false);
       }
     };
 
-    fetchCertificate();
-  }, [courseid, session?.data?.tokens?.access_token, org?.id]);
+    if (contentLang.ready) fetchCertificate();
+  }, [courseid, session?.data?.tokens?.access_token, org?.id, contentLang.lang, contentLang.ready]);
 
 
 
-  // Generate PDF using canvas
+  // Single source of truth for the certificate's contents. Both the visible
+  // certificate and the offscreen one we rasterise into the PDF are rendered
+  // from this, so they cannot drift apart.
+  const certificatePreviewProps = useMemo(() => {
+    if (!userCertificate) return null;
+    const config = userCertificate.certification?.config || {};
+    return {
+      certificationName: config.certification_name,
+      certificationDescription: config.certification_description,
+      certificationType: config.certification_type,
+      certificatePattern: config.certificate_pattern,
+      certificateInstructor: config.certificate_instructor,
+      certificateId: userCertificate.certificate_user.user_certification_uuid,
+      learnerName,
+      awardedDate: new Date(userCertificate.certificate_user.created_at).toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+      }),
+      qrCodeLink,
+    };
+  }, [userCertificate, learnerName, qrCodeLink]);
+
+  // Generate the PDF from the SAME <CertificatePreview> the learner sees.
+  //
+  // This used to build its own certificate out of a hand-written HTML string,
+  // which had drifted into a different design: no pattern artwork, no org logo
+  // or name, an emoji instead of the award mark, Arial instead of the app's
+  // type. We now rasterise a hidden, fixed-width render of the real component
+  // (`certificateCaptureRef` below), the same way CourseEndView does, so the
+  // download always matches the certificate on screen.
   const downloadCertificate = async () => {
     if (!userCertificate) return;
+    const node = certificateCaptureRef.current;
+    if (!node) return;
 
     try {
-      const [{ default: html2canvas }, { default: jsPDF }, QRCode] = await Promise.all([
-        // html2canvas-pro understands modern CSS color functions (oklch/lab/
-        // color-mix) emitted by Tailwind v4; classic html2canvas throws on them.
-        import('html2canvas-pro'),
-        import('jspdf'),
-        import('qrcode'),
-      ]);
-      // Create a temporary div for the certificate
-      const certificateDiv = document.createElement('div');
-      certificateDiv.style.position = 'absolute';
-      certificateDiv.style.left = '-9999px';
-      certificateDiv.style.top = '0';
-      certificateDiv.style.width = '800px';
-      certificateDiv.style.height = '600px';
-      certificateDiv.style.background = 'white';
-      certificateDiv.style.padding = '40px';
-      certificateDiv.style.fontFamily = 'Arial, sans-serif';
-      certificateDiv.style.textAlign = 'center';
-      certificateDiv.style.display = 'flex';
-      certificateDiv.style.flexDirection = 'column';
-      certificateDiv.style.justifyContent = 'center';
-      certificateDiv.style.alignItems = 'center';
-      certificateDiv.style.position = 'relative';
-      certificateDiv.style.overflow = 'hidden';
-
-      // Get theme colors based on pattern
-      const getPatternTheme = (pattern: string) => {
-        switch (pattern) {
-          case 'royal':
-            return { primary: '#b45309', secondary: '#d97706', icon: '#d97706' };
-          case 'tech':
-            return { primary: '#0e7490', secondary: '#0891b2', icon: '#0891b2' };
-          case 'nature':
-            return { primary: '#15803d', secondary: '#16a34a', icon: '#16a34a' };
-          case 'geometric':
-            return { primary: '#7c3aed', secondary: '#9333ea', icon: '#9333ea' };
-          case 'vintage':
-            return { primary: '#c2410c', secondary: '#ea580c', icon: '#ea580c' };
-          case 'waves':
-            return { primary: '#1d4ed8', secondary: '#2563eb', icon: '#2563eb' };
-          case 'minimal':
-            return { primary: '#374151', secondary: '#4b5563', icon: '#4b5563' };
-          case 'professional':
-            return { primary: '#334155', secondary: '#475569', icon: '#475569' };
-          case 'academic':
-            return { primary: '#3730a3', secondary: '#4338ca', icon: '#4338ca' };
-          case 'modern':
-            return { primary: '#1d4ed8', secondary: '#2563eb', icon: '#2563eb' };
-          default:
-            return { primary: '#374151', secondary: '#4b5563', icon: '#4b5563' };
-        }
-      };
-
-      const theme = getPatternTheme(userCertificate.certification.config.certificate_pattern);
-      const certificateId = userCertificate.certificate_user.user_certification_uuid;
-      const qrCodeData = qrCodeLink ;
-
-      // Escape the learner-controlled name before injecting into innerHTML.
-      const escapeHtml = (s: string) =>
-        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-         .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-      const safeLearnerName = learnerName ? escapeHtml(learnerName) : '';
-
-      // Generate QR code
-      const qrCodeDataUrl = await QRCode.toDataURL(qrCodeData, {
-        width: 120,
-        margin: 2,
-        color: {
-          dark: '#000000',
-          light: '#FFFFFF'
-        },
-        errorCorrectionLevel: 'M',
-        type: 'image/png'
-      });
-
-      // Create certificate content
-      certificateDiv.innerHTML = `
-        <div style="
-          position: absolute;
-          top: 20px;
-          left: 20px;
-          font-size: 12px;
-          color: ${theme.secondary};
-          font-weight: 500;
-        ">ID: ${certificateId}</div>
-        
-        <div style="
-          position: absolute;
-          top: 20px;
-          right: 20px;
-          width: 80px;
-          height: 80px;
-          border: 2px solid ${theme.secondary};
-          border-radius: 8px;
-          background: white;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        ">
-          <img src="${qrCodeDataUrl}" alt="QR Code" style="width: 100%; height: 100%; object-fit: contain;" />
-        </div>
-        
-        <div style="
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          gap: 8px;
-          margin-bottom: 30px;
-          font-size: 14px;
-          color: ${theme.secondary};
-          font-weight: 500;
-          text-transform: uppercase;
-          letter-spacing: 1px;
-        ">
-          <div style="width: 24px; height: 1px; background: linear-gradient(90deg, transparent, ${theme.secondary}, transparent);"></div>
-          Certificate
-          <div style="width: 24px; height: 1px; background: linear-gradient(90deg, transparent, ${theme.secondary}, transparent);"></div>
-        </div>
-        
-        <div style="
-          width: 80px;
-          height: 80px;
-          background: linear-gradient(135deg, ${theme.icon}20 0%, ${theme.icon}40 100%);
-          border-radius: 50%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          margin: 0 auto 30px;
-          font-size: 40px;
-          line-height: 1;
-        ">🏆</div>
-        
-        <div style="
-          font-size: 32px;
-          font-weight: bold;
-          color: ${theme.primary};
-          margin-bottom: 20px;
-          line-height: 1.2;
-          max-width: 600px;
-        ">${userCertificate.certification.config.certification_name}</div>
-
-        ${safeLearnerName ? `
-        <div style="
-          margin-bottom: 14px;
-        ">
-          <div style="
-            font-size: 12px;
-            color: ${theme.secondary};
-            text-transform: uppercase;
-            letter-spacing: 1px;
-            margin-bottom: 3px;
-          ">Presented to</div>
-          <div style="
-            font-size: 22px;
-            font-weight: bold;
-            color: ${theme.primary};
-          ">${safeLearnerName}</div>
-        </div>` : ''}
-
-        <div style="
-          font-size: 18px;
-          color: #6b7280;
-          margin-bottom: 30px;
-          line-height: 1.5;
-          max-width: 500px;
-        ">${userCertificate.certification.config.certification_description || 'This is to certify that the course has been successfully completed.'}</div>
-        
-        <div style="
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          gap: 4px;
-          margin: 20px 0;
-        ">
-          <div style="width: 8px; height: 1px; background: ${theme.secondary}; opacity: 0.5;"></div>
-          <div style="width: 4px; height: 4px; background: ${theme.primary}; border-radius: 50%; opacity: 0.6;"></div>
-          <div style="width: 8px; height: 1px; background: ${theme.secondary}; opacity: 0.5;"></div>
-        </div>
-        
-        <div style="
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          font-size: 16px;
-          color: ${theme.primary};
-          background: ${theme.icon}10;
-          padding: 12px 24px;
-          border-radius: 20px;
-          border: 1px solid ${theme.icon}20;
-          font-weight: 500;
-          margin-bottom: 30px;
-          white-space: nowrap;
-        ">
-          <span style="font-weight: bold; font-size: 18px;">✓</span>
-          <span>${userCertificate.certification.config.certification_type === 'completion' ? 'Course Completion' :
-            userCertificate.certification.config.certification_type === 'achievement' ? 'Achievement Based' :
-            userCertificate.certification.config.certification_type === 'assessment' ? 'Assessment Based' :
-            userCertificate.certification.config.certification_type === 'participation' ? 'Participation' :
-            userCertificate.certification.config.certification_type === 'mastery' ? 'Skill Mastery' :
-            userCertificate.certification.config.certification_type === 'professional' ? 'Professional Development' :
-            userCertificate.certification.config.certification_type === 'continuing' ? 'Continuing Education' :
-            userCertificate.certification.config.certification_type === 'workshop' ? 'Workshop Attendance' :
-            userCertificate.certification.config.certification_type === 'specialization' ? 'Specialization' : 'Course Completion'}</span>
-        </div>
-        
-        <div style="
-          margin-top: 30px;
-          padding: 24px;
-          background: #f8fafc;
-          border-radius: 8px;
-          border: 1px solid #e2e8f0;
-          max-width: 400px;
-        ">
-          <div style="margin: 8px 0; font-size: 14px; color: #374151;">
-            <strong style="color: ${theme.primary};">Certificate ID:</strong> ${certificateId}
-          </div>
-          <div style="margin: 8px 0; font-size: 14px; color: #374151;">
-            <strong style="color: ${theme.primary};">Awarded:</strong> ${new Date(userCertificate.certificate_user.created_at).toLocaleDateString('en-US', {
-              year: 'numeric',
-              month: 'long',
-              day: 'numeric'
-            })}
-          </div>
-          ${userCertificate.certification.config.certificate_instructor ? 
-            `<div style="margin: 8px 0; font-size: 14px; color: #374151;">
-              <strong style="color: ${theme.primary};">Instructor:</strong> ${userCertificate.certification.config.certificate_instructor}
-            </div>` : ''
-          }
-        </div>
-        
-        <div style="
-          margin-top: 20px;
-          font-size: 12px;
-          color: #6b7280;
-        ">
-          This certificate can be verified at ${qrCodeData.replace('https://', '').replace('http://', '')}
-        </div>
-      `;
-
-      // Add to document temporarily
-      document.body.appendChild(certificateDiv);
-
-      // Convert to canvas
-      const canvas = await html2canvas(certificateDiv, {
-        width: 800,
-        height: 600,
-        scale: 2, // Higher resolution
-        useCORS: true,
-        allowTaint: true,
-        backgroundColor: '#ffffff'
-      });
-
-      // Remove temporary div
-      document.body.removeChild(certificateDiv);
-
-      // Create PDF
-      const imgData = canvas.toDataURL('image/png');
-      const pdf = new jsPDF('landscape', 'mm', 'a4');
-      
-      // Calculate dimensions to center the certificate
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-      const imgWidth = 280; // mm
-      const imgHeight = 210; // mm
-      
-      // Center the image
-      const x = (pdfWidth - imgWidth) / 2;
-      const y = (pdfHeight - imgHeight) / 2;
-      
-      pdf.addImage(imgData, 'PNG', x, y, imgWidth, imgHeight);
-      
-      // Save the PDF
-      const fileName = `${userCertificate.certification.config.certification_name.replace(/[^a-zA-Z0-9]/g, '_')}_Certificate.pdf`;
-      pdf.save(fileName);
+      await downloadCertificateNodeAsPdf(
+        node,
+        certificateFileName(userCertificate.certification?.config?.certification_name),
+      );
 
       track(AnalyticsEvent.CertificateDownloaded, {
         certification_type: userCertificate.certification.config.certification_type,
       });
-
     } catch (error) {
       console.error('Error generating PDF:', error);
-      toast.error('Failed to generate PDF. Please try again.');
+      toast.error(t('certificate.download_failed'));
     }
   };
 
@@ -406,11 +183,11 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
     try {
       await navigator.clipboard.writeText(qrCodeLink);
       setLinkCopied(true);
-      toast.success('Verification link copied to clipboard');
+      toast.success(t('certificate.user_page.link_copied_toast'));
       setTimeout(() => setLinkCopied(false), 2000);
     } catch (error) {
       console.error('Error copying verification link:', error);
-      toast.error('Failed to copy link. Please try again.');
+      toast.error(t('certificate.user_page.copy_failed'));
     }
   };
 
@@ -419,7 +196,7 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
       <div className="min-h-screen flex items-center justify-center">
         <div className="text-center">
           <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
-          <p className="text-gray-600">Loading certificate...</p>
+          <p className="text-gray-600">{t('certificate.loading_certificate')}</p>
         </div>
       </div>
     );
@@ -430,14 +207,14 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
       <div className="min-h-screen flex items-center justify-center">
         <div className="text-center max-w-md mx-auto p-6">
           <div className="bg-red-50 border border-red-200 rounded-lg p-6">
-            <h2 className="text-xl font-semibold text-red-800 mb-2">Certificate Not Available</h2>
+            <h2 className="text-xl font-semibold text-red-800 mb-2">{t('certificate.user_page.not_available')}</h2>
             <p className="text-red-600 mb-4">{error}</p>
             <Link
               href={getUriWithOrg(orgslug, '') + `/course/${courseid}`}
-              className="inline-flex items-center space-x-2 bg-blue-600 text-white px-6 py-3 rounded-full hover:bg-blue-700 transition duration-200"
+              className="lh-t-btn inline-flex items-center space-x-2 bg-blue-600 text-white px-6 py-3 rounded-full hover:bg-blue-700 transition duration-200"
             >
               <ArrowLeft className="w-5 h-5" />
-              <span>Back to Course</span>
+              <span>{t('courses.back_to_course')}</span>
             </Link>
           </div>
         </div>
@@ -450,16 +227,16 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
       <div className="min-h-screen flex items-center justify-center">
         <div className="text-center max-w-md mx-auto p-6">
           <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-6">
-            <h2 className="text-xl font-semibold text-yellow-800 mb-2">No Certificate Found</h2>
+            <h2 className="text-xl font-semibold text-yellow-800 mb-2">{t('certificate.user_page.no_certificate_found')}</h2>
             <p className="text-yellow-600 mb-4">
-              No certificate is available for this course. Please contact your instructor for more information.
+              {t('certificate.no_certificate_available')}
             </p>
             <Link
               href={getUriWithOrg(orgslug, '') + `/course/${courseid}`}
-              className="inline-flex items-center space-x-2 bg-blue-600 text-white px-6 py-3 rounded-full hover:bg-blue-700 transition duration-200"
+              className="lh-t-btn inline-flex items-center space-x-2 bg-blue-600 text-white px-6 py-3 rounded-full hover:bg-blue-700 transition duration-200"
             >
               <ArrowLeft className="w-5 h-5" />
-              <span>Back to Course</span>
+              <span>{t('courses.back_to_course')}</span>
             </Link>
           </div>
         </div>
@@ -477,33 +254,33 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
             className="inline-flex items-center space-x-2 text-gray-600 hover:text-gray-900 transition duration-200"
           >
             <ArrowLeft className="w-5 h-5" />
-            <span>Back to Course</span>
+            <span>{t('courses.back_to_course')}</span>
           </Link>
           
           <div className="flex items-center space-x-3">
             <button
               onClick={copyVerificationLink}
-              aria-label="Copy certificate verification link"
+              aria-label={t('certificate.user_page.copy_link_aria')}
               className="inline-flex items-center space-x-2 bg-gray-100 text-gray-700 px-5 py-3 rounded-full hover:bg-gray-200 transition duration-200"
             >
               {linkCopied ? <Check className="w-5 h-5" /> : <Copy className="w-5 h-5" />}
-              <span>{linkCopied ? 'Copied' : 'Copy link'}</span>
+              <span>{linkCopied ? t('certificate.user_page.copied') : t('certificate.user_page.copy_link')}</span>
             </button>
             <button
               onClick={shareToLinkedIn}
-              aria-label="Add this certificate to your LinkedIn profile"
+              aria-label={t('certificate.user_page.linkedin_aria')}
               className="inline-flex items-center space-x-2 bg-[#0a66c2] text-white px-6 py-3 rounded-full hover:bg-[#004182] transition duration-200"
             >
               <Share2 className="w-5 h-5" />
-              <span>Share on LinkedIn</span>
+              <span>{t('certificate.user_page.share_linkedin')}</span>
             </button>
             <button
               onClick={downloadCertificate}
-              aria-label="Download certificate as PDF"
+              aria-label={t('certificate.user_page.download_aria')}
               className="inline-flex items-center space-x-2 bg-green-600 text-white px-6 py-3 rounded-full hover:bg-green-700 transition duration-200"
             >
               <Download className="w-5 h-5" />
-              <span>Download PDF</span>
+              <span>{t('certificate.page.download')}</span>
             </button>
           </div>
         </div>
@@ -511,31 +288,33 @@ const CertificatePage: React.FC<CertificatePageProps> = ({ orgslug, courseid, qr
         {/* Certificate Display */}
         <div className="bg-white rounded-2xl shadow-lg p-8">
           <div className="max-w-2xl mx-auto">
-            <CertificatePreview
-              certificationName={userCertificate.certification.config.certification_name}
-              certificationDescription={userCertificate.certification.config.certification_description}
-              certificationType={userCertificate.certification.config.certification_type}
-              certificatePattern={userCertificate.certification.config.certificate_pattern}
-              certificateInstructor={userCertificate.certification.config.certificate_instructor}
-              certificateId={userCertificate.certificate_user.user_certification_uuid}
-              learnerName={learnerName}
-              awardedDate={new Date(userCertificate.certificate_user.created_at).toLocaleDateString('en-US', {
-                year: 'numeric',
-                month: 'long',
-                day: 'numeric'
-              })}
-              qrCodeLink={qrCodeLink}
-            />
+            {certificatePreviewProps && <CertificatePreview {...certificatePreviewProps} />}
           </div>
         </div>
+
+        {/* PDF source. Identical props to the visible certificate above, just
+            pinned to a fixed width so the export is the same on every screen.
+            Kept in the layout (offscreen, not display:none) because html2canvas
+            cannot measure a hidden subtree. */}
+        {certificatePreviewProps && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed top-0 start-0 -z-50 opacity-0"
+            style={{ transform: 'translateX(-200vw)' }}
+          >
+            <div ref={certificateCaptureRef} style={{ width: CERTIFICATE_CAPTURE_WIDTH }}>
+              <CertificatePreview {...certificatePreviewProps} />
+            </div>
+          </div>
+        )}
 
         {/* Instructions */}
         <div className="mt-8 text-center text-gray-600">
           <p className="mb-2">
-            Click "Download PDF" to generate and download a high-quality certificate PDF.
+            {t('certificate.user_page.instructions')}
           </p>
           <p className="text-sm">
-            The PDF includes a scannable QR code for certificate verification.
+            {t('certificate.user_page.qr_note')}
           </p>
         </div>
       </div>

@@ -1,6 +1,9 @@
 'use client'
 import { useAssignments } from '@components/Contexts/Assignments/AssignmentContext'
-import { useAssignmentTaskSubmissions } from '@components/Contexts/Assignments/AssignmentSubmissionContext'
+import {
+  useAssignmentSubmission,
+  useAssignmentTaskSubmissions,
+} from '@components/Contexts/Assignments/AssignmentSubmissionContext'
 import {
   useAssignmentsTask,
   useAssignmentsTaskDispatch,
@@ -18,21 +21,7 @@ import {
   PLAYGROUND_LANGUAGES,
   getLanguageById,
 } from '@components/Objects/Editor/Extensions/CodePlayground/languages'
-import {
-  Plus,
-  Minus,
-  Play,
-  Loader2,
-  CheckCircle2,
-  XCircle,
-  Eye,
-  EyeOff,
-  ChevronDown,
-  ChevronRight,
-  ShieldCheck,
-  BookOpen,
-  Settings2,
-} from 'lucide-react'
+import { Plus, Minus, Play, CircleNotch, CheckCircle, XCircle, Eye, EyeSlash, CaretDown, CaretRight, ShieldCheck, Lock, GearSix } from '@phosphor-icons/react'
 import React, { useEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import { v4 as uuidv4 } from 'uuid'
@@ -96,7 +85,12 @@ type CodeTaskContents = {
   show_test_details_on_fail?: boolean     // reveal Expected/Got on a failed test (default true)
   show_hidden_test_count?: boolean        // show "N hidden tests" badge (default true)
   require_passing_to_submit?: boolean     // student must pass visible tests to save (default false)
-  show_solution_after_submit?: boolean    // show reference solution once a submission exists (default false)
+  // DEPRECATED / INERT: the API strips `solution_code` from the task contents
+  // for EVERY student, unconditionally and by design, so a learner can never
+  // receive the reference solution and this flag can never have an effect.
+  // The teacher-facing toggle was removed (it silently did nothing), but the
+  // field is kept on the type so existing stored contents round-trip unchanged.
+  show_solution_after_submit?: boolean
 }
 
 type CodeTestResult = {
@@ -123,6 +117,9 @@ const cmStyles: React.CSSProperties = {
   fontSize: '14px',
   fontFamily: "'JetBrains Mono', 'Fira Code', 'SF Mono', Menlo, monospace",
 }
+// rtl-ok: CodeMirror is dir="ltr" regardless of UI language. Code reads
+// left-to-right by language spec, and the editor computes gutter, cursor and
+// selection geometry physically. The gutter border stays physical to match.
 const cmClassName = [
   '[&_.cm-editor]:!bg-[#1a1b26]',
   '[&_.cm-gutters]:!bg-[#1a1b26]',
@@ -177,6 +174,20 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
   const taskSubmissionsMap = useAssignmentTaskSubmissions()
   const queryClient = useQueryClient()
 
+  // Student lock, derived exactly like the sibling task types (see
+  // TaskShortAnswerObject) and like AssignmentBoxUI's own `canStudentSave`:
+  // once the learner has SUBMITTED for grading (or been GRADED) auto-save is
+  // switched off, so anything they keep typing is silently discarded on
+  // reload. The editor must therefore become read-only at that point.
+  const assignmentSubmission = useAssignmentSubmission() as any
+  const latestSubmissionStatus =
+    Array.isArray(assignmentSubmission) && assignmentSubmission.length > 0
+      ? assignmentSubmission[0]?.submission_status
+      : null
+  const submissionIsGraded = latestSubmissionStatus === 'GRADED'
+  const canStudentSave =
+    !submissionIsGraded && latestSubmissionStatus !== 'SUBMITTED'
+
   // Editor state
   const [contents, setContents] = useState<CodeTaskContents>(DEFAULT_CONTENTS)
   const [code, setCode] = useState('')
@@ -223,7 +234,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
 
   // Anti-copy-paste: if the assignment has anti_copy_paste enabled, inject a
   // CodeMirror extension that blocks paste events and shows a toast. Only
-  // applied in the student view — teachers and graders can paste freely.
+  // applied in the student view; teachers and graders can paste freely.
   const antiPasteEnabled =
     view === 'student' && !!assignment?.assignment_object?.anti_copy_paste
 
@@ -311,7 +322,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
   // submissions map. Re-runs when either context payload arrives.
   useEffect(() => {
     if (view !== 'student' || !assignmentTaskUUID) return
-    // Definition (starter code) — hydrate once. Re-running would reset the
+    // Definition (starter code): hydrate once. Re-running would reset the
     // editor to starter code over the learner's edits.
     if (defHydratedForRef.current !== assignmentTaskUUID) {
       const task = assignment?.assignment_tasks?.find(
@@ -333,7 +344,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
         defHydratedForRef.current = assignmentTaskUUID
       }
     }
-    // Saved submission — hydrate once, when the batch first resolves. Runs even
+    // Saved submission: hydrate once, when the batch first resolves. Runs even
     // if the learner already started typing: the submission uuid + baseline
     // (initialCode) are always adopted so a save targets the right row and dirty
     // detection works, while their in-progress code is preserved.
@@ -355,7 +366,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
     }
   }, [view, assignmentTaskUUID, assignment?.assignment_tasks, taskSubmissionsMap])
 
-  // Grading view still uses per-task fetches — there's only ever one task
+  // Grading view still uses per-task fetches; there's only ever one task
   // open at a time in the grading modal so the N+1 cost doesn't apply.
   useEffect(() => {
     if (view === 'grading') {
@@ -387,25 +398,39 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
   }
 
   // Student-gating helpers: derived from the student-behavior flags.
+  // `visibleTestCases` are the only ones a learner can see, run and reason
+  // about; the API strips the hidden ones' stdin/expectedStdout before the
+  // task ever reaches them.
+  const visibleTestCases = contents.test_cases.filter((tc) => !tc.hidden)
   // `visibleResults` is the subset of run results that are NOT hidden test
-  // cases — those are the only ones the student can see and reason about.
+  // cases; those are the only ones the student can see and reason about.
   const visibleResults = results.filter((r) => {
     const tc = contents.test_cases.find((t) => t.id === r.id)
     return !tc?.hidden
   })
   const allVisiblePassing =
     visibleResults.length > 0 && visibleResults.every((r) => r.passed)
-  // Only enforce the "must pass" gate when the teacher turned it on.
-  const submissionGatedByPassing = contents.require_passing_to_submit === true
+  // Only enforce the "must pass" gate when the teacher turned it on AND there
+  // is at least one visible test to pass. A task made of hidden tests only
+  // could otherwise never satisfy the gate, locking the learner out forever.
+  const submissionGatedByPassing =
+    contents.require_passing_to_submit === true && visibleTestCases.length > 0
   const submissionBlocked = submissionGatedByPassing && !allVisiblePassing
 
   // --- SUBMIT (student) ---
   async function submitFC(opts?: { silent?: boolean }) {
     if (!assignmentTaskUUID) return true
     // Enforce "must pass all visible tests" gate if the teacher enabled it.
+    // This is a POLICY refusal, not a failure: returning `false` would make
+    // useAutoSave treat it as a transient error and retry every few seconds
+    // forever (permanent amber autosave_retry "Couldn't save" chip) and would
+    // also fail the assignment-wide flushAll(), blocking submission of the
+    // WHOLE assignment. `'blocked'` is handled by useAutoSave as terminal:
+    // no retry, no error state. Genuine network/server failures below still
+    // return `false` so they keep being retried.
     if (submissionBlocked) {
       if (!opts?.silent) toast.error(t('dashboard.assignments.editor.task_editor.code.must_pass_toast'))
-      return false
+      return 'blocked' as const
     }
     const values = {
       assignment_task_submission_uuid: userSubmissions?.assignment_task_submission_uuid || null,
@@ -426,10 +451,15 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
     if (res.success) {
       setUserSubmissions(res.data)
       setInitialCode(code)
-      // Refresh the batch task-submissions cache so a future re-mount sees the
-      // new submission. Skipped on silent auto-saves (draft; would refetch ~1s).
+      // Keep the shared 60s batch cache in sync with what we just saved, even on
+      // a silent auto-save. Patching the cached entry in place (no refetch)
+      // avoids the stale-hydration bug: a remount that reads the batch would
+      // otherwise get the pre-save submission and overwrite the newer code.
+      queryClient.setQueryData(
+        queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+        (old: any) => (old ? { ...old, [assignmentTaskUUID]: res.data } : old)
+      )
       if (!opts?.silent) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) })
         toast.success(t('dashboard.assignments.editor.toasts.task_saved'))
       }
       return true
@@ -442,14 +472,29 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
   // --- RUN CODE ---
   async function runCode() {
     if (isRunning) return
-    if (contents.test_cases.length === 0) {
-      toast.error('No test cases defined')
+    // The API strips `stdin` / `expectedStdout` from every HIDDEN test case
+    // before sending the task contents to a student (deliberate: hidden tests
+    // must stay secret). Sending them back would post
+    // {stdin: undefined, expected_stdout: undefined}, which JSON.stringify
+    // drops entirely (and the server's TestCase model requires both), so the
+    // WHOLE batch 422'd and the learner got zero results, including for the
+    // visible tests. Students therefore only ever run the visible tests; the
+    // hidden ones are executed server-side at grading time.
+    const testCasesToRun =
+      view === 'student' ? visibleTestCases : contents.test_cases
+    if (testCasesToRun.length === 0) {
+      toast.error(
+        view === 'student'
+          ? t('dashboard.assignments.editor.task_editor.code.no_runnable_tests', {
+              defaultValue: 'This task has no tests you can run; your code is checked at grading time.',
+            })
+          : t('dashboard.assignments.editor.task_editor.code_object.no_test_cases')
+      )
       return
     }
     setIsRunning(true)
     setShowResults(true)
     try {
-      // Always run ALL test cases — hidden ones just have details masked in the UI
       const resp = await fetch(`${getAPIUrl()}code/execute-batch`, {
         method: 'POST',
         headers: {
@@ -457,9 +502,10 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
           Authorization: `Bearer ${access_token}`,
         },
         body: JSON.stringify({
+          activity_uuid: assignment?.activity_object?.activity_uuid,
           language_id: contents.language_id,
           source_code: code,
-          test_cases: contents.test_cases.map((tc) => ({
+          test_cases: testCasesToRun.map((tc) => ({
             id: tc.id,
             label: tc.label,
             stdin: tc.stdin,
@@ -471,27 +517,32 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '')
         console.error('Judge0 error response:', resp.status, errText)
-        toast.error(`Code execution failed (${resp.status})`)
+        toast.error(t('dashboard.assignments.editor.task_editor.code_object.exec_failed_status', { status: resp.status }))
         return
       }
 
       const data = await resp.json()
-      const newResults: CodeTestResult[] = data.results.map((r: any) => ({
-        id: r.id,
-        label: r.label,
-        passed: r.passed,
-        actual_stdout: r.actual_stdout,
-        expected_stdout: r.expected_stdout,
-        stderr: r.stderr,
-        compile_output: r.compile_output,
-        status: r.status,
-        time: r.time,
-        memory: r.memory,
-      }))
+      // Match every result back to its test case BY ID; after filtering, array
+      // indices no longer line up with contents.test_cases.
+      const newResults: CodeTestResult[] = (data.results ?? []).map((r: any) => {
+        const tc = testCasesToRun.find((t) => t.id === r.id)
+        return {
+          id: r.id ?? tc?.id,
+          label: r.label ?? tc?.label ?? '',
+          passed: r.passed,
+          actual_stdout: r.actual_stdout,
+          expected_stdout: r.expected_stdout,
+          stderr: r.stderr,
+          compile_output: r.compile_output,
+          status: r.status,
+          time: r.time,
+          memory: r.memory,
+        }
+      })
       setResults(newResults)
     } catch (err) {
       console.error('Code execution error:', err)
-      toast.error('Code execution failed')
+      toast.error(t('dashboard.assignments.editor.task_editor.code_object.exec_failed'))
     } finally {
       setIsRunning(false)
     }
@@ -526,6 +577,10 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
           Authorization: `Bearer ${access_token}`,
         },
         body: JSON.stringify({
+          // Grading intentionally runs ALL test cases, hidden ones included:
+          // this view is instructor-only and its contents are NOT stripped, so
+          // stdin/expectedStdout are present. Do not filter here.
+          activity_uuid: assignment?.activity_object?.activity_uuid,
           language_id: contents.language_id,
           source_code: code,
           test_cases: contents.test_cases.map((tc) => ({
@@ -538,7 +593,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
       })
 
       if (!resp.ok) {
-        toast.error('Code execution failed during grading')
+        toast.error(t('dashboard.assignments.editor.task_editor.code_object.exec_failed_grading'))
         return
       }
 
@@ -565,7 +620,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
         finalGrade = totalCount > 0 ? Math.round((passedCount / totalCount) * maxPoints) : 0
       }
 
-      const feedback = `Auto graded: ${passedCount}/${totalCount} tests passed — ${finalGrade}/${maxPoints} points`
+      const feedback = `Auto graded: ${passedCount}/${totalCount} tests passed, ${finalGrade}/${maxPoints} points`
 
       const values = {
         assignment_task_submission_uuid: userSubmissions.assignment_task_submission_uuid,
@@ -587,13 +642,13 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
       )
       if (res.success) {
         getAssignmentTaskSubmissionFromIdentifiedUserUI()
-        toast.success(`Task graded: ${finalGrade}/${maxPoints} points`)
+        toast.success(t('dashboard.assignments.editor.task_editor.code_object.graded', { grade: finalGrade, max: maxPoints }))
       } else {
-        toast.error('Error grading task')
+        toast.error(t('dashboard.assignments.editor.task_editor.code_object.grade_error'))
       }
     } catch (err) {
       console.error('Grading error:', err)
-      toast.error('Error during grading')
+      toast.error(t('dashboard.assignments.editor.task_editor.code_object.grading_error'))
     } finally {
       setIsRunning(false)
     }
@@ -650,7 +705,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
             {/* Language & Grading Mode */}
             <div className="flex flex-col sm:flex-row gap-3">
               <div className="flex flex-col space-y-1 flex-1">
-                <label className="text-xs font-semibold text-slate-500">Language</label>
+                <label className="text-xs font-semibold text-slate-500">{t('dashboard.assignments.editor.task_editor.code_object.language')}</label>
                 <select
                   value={contents.language_id}
                   onChange={(e) => {
@@ -673,7 +728,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                 </select>
               </div>
               <div className="flex flex-col space-y-1 flex-1">
-                <label className="text-xs font-semibold text-slate-500">Grading Mode</label>
+                <label className="text-xs font-semibold text-slate-500">{t('dashboard.assignments.editor.task_editor.code_object.grading_mode')}</label>
                 <select
                   value={contents.grading_mode}
                   onChange={(e) =>
@@ -681,17 +736,17 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                   }
                   className="px-3 py-1.5 text-sm border border-gray-200 rounded-md bg-white"
                 >
-                  <option value="equal_weight">Equal Weight</option>
-                  <option value="binary">Binary (All or Nothing)</option>
-                  <option value="custom_weights">Custom Weights</option>
+                  <option value="equal_weight">{t('dashboard.assignments.editor.task_editor.code_object.equal_weight')}</option>
+                  <option value="binary">{t('dashboard.assignments.editor.task_editor.code_object.binary_all_or_nothing')}</option>
+                  <option value="custom_weights">{t('dashboard.assignments.editor.task_editor.code_object.custom_weights')}</option>
                 </select>
               </div>
             </div>
 
             {/* Starter Code */}
             <div className="flex flex-col space-y-1">
-              <label className="text-xs font-semibold text-slate-500">Starter Code</label>
-              <div className={`rounded-md overflow-hidden ${cmClassName}`}>
+              <label className="text-xs font-semibold text-slate-500">{t('dashboard.assignments.editor.task_editor.code_object.starter_code')}</label>
+              <div dir="ltr" className={`rounded-md overflow-hidden ${cmClassName}`}>
                 {cmTheme && (
                   <CodeMirror
                     value={code}
@@ -712,11 +767,11 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                 onClick={() => setShowSolution(!showSolution)}
                 className="flex items-center space-x-1 text-xs font-semibold text-slate-500 hover:text-slate-700"
               >
-                {showSolution ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                <span>Solution Code (optional, for instructor reference)</span>
+                {showSolution ? <CaretDown size={14} /> : <CaretRight size={14} className="rtl:rotate-180" />}
+                <span>{t('dashboard.assignments.editor.task_editor.code_object.solution_code')}</span>
               </button>
               {showSolution && (
-                <div className={`rounded-md overflow-hidden ${cmClassName}`}>
+                <div dir="ltr" className={`rounded-md overflow-hidden ${cmClassName}`}>
                   {cmTheme && (
                     <CodeMirror
                       value={contents.solution_code}
@@ -735,13 +790,13 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
             {/* Test Cases */}
             <div className="flex flex-col space-y-2">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-semibold text-slate-500">Test Cases</label>
+                <label className="text-xs font-semibold text-slate-500">{t('dashboard.assignments.editor.task_editor.code_object.test_cases')}</label>
                 <button
                   onClick={addTestCase}
                   className="flex items-center space-x-1 text-xs font-semibold text-emerald-600 hover:text-emerald-700"
                 >
                   <Plus size={14} />
-                  <span>Add Test Case</span>
+                  <span>{t('dashboard.assignments.editor.task_editor.code_object.add_test_case')}</span>
                 </button>
               </div>
               {contents.test_cases.map((tc, index) => (
@@ -754,7 +809,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                       <input
                         value={tc.label}
                         onChange={(e) => updateTestCase(index, 'label', e.target.value)}
-                        placeholder="Test label"
+                        placeholder={t('dashboard.assignments.editor.task_editor.code_object.test_label')}
                         className="px-2 py-1 text-sm border border-gray-200 rounded-md flex-1"
                       />
                       <button
@@ -764,9 +819,9 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                             ? 'bg-amber-100 text-amber-700'
                             : 'bg-slate-100 text-slate-500'
                         }`}
-                        title={tc.hidden ? 'Hidden from students' : 'Visible to students'}
+                        title={tc.hidden ? t('dashboard.assignments.editor.task_editor.code_object.hidden_from_students') : t('dashboard.assignments.editor.task_editor.code_object.visible_to_students')}
                       >
-                        {tc.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                        {tc.hidden ? <EyeSlash size={12} /> : <Eye size={12} />}
                         <span>{tc.hidden ? 'Hidden' : 'Visible'}</span>
                       </button>
                       {contents.grading_mode === 'custom_weights' && (
@@ -776,34 +831,34 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                           onChange={(e) => updateTestCase(index, 'weight', Math.max(1, Number(e.target.value)))}
                           className="w-16 px-2 py-1 text-sm border border-gray-200 rounded-md text-center"
                           min={1}
-                          title="Weight"
+                          title={t('dashboard.assignments.editor.task_editor.code_object.weight')}
                         />
                       )}
                     </div>
                     <button
                       onClick={() => removeTestCase(index)}
-                      className="w-6 h-6 flex items-center justify-center rounded-md bg-slate-100 text-slate-400 hover:bg-red-100 hover:text-red-500 ml-2"
+                      className="w-6 h-6 flex items-center justify-center rounded-md bg-slate-100 text-slate-400 hover:bg-red-100 hover:text-red-500 ms-2"
                     >
                       <Minus size={12} />
                     </button>
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <div className="flex flex-col space-y-1 flex-1">
-                      <label className="text-[10px] font-semibold text-slate-400 uppercase">Stdin</label>
+                      <label className="text-[10px] font-semibold text-slate-400 uppercase">{t('dashboard.assignments.editor.task_editor.code_object.stdin')}</label>
                       <textarea
                         value={tc.stdin}
                         onChange={(e) => updateTestCase(index, 'stdin', e.target.value)}
-                        placeholder="Input"
+                        placeholder={t('dashboard.assignments.editor.task_editor.code_object.input')}
                         rows={2}
                         className="px-2 py-1 text-sm border border-gray-200 rounded-md font-mono resize-y"
                       />
                     </div>
                     <div className="flex flex-col space-y-1 flex-1">
-                      <label className="text-[10px] font-semibold text-slate-400 uppercase">Expected Stdout</label>
+                      <label className="text-[10px] font-semibold text-slate-400 uppercase">{t('dashboard.assignments.editor.task_editor.code_object.expected_stdout')}</label>
                       <textarea
                         value={tc.expectedStdout}
                         onChange={(e) => updateTestCase(index, 'expectedStdout', e.target.value)}
-                        placeholder="Expected output"
+                        placeholder={t('dashboard.assignments.editor.task_editor.code_object.expected_output')}
                         rows={2}
                         className="px-2 py-1 text-sm border border-gray-200 rounded-md font-mono resize-y"
                       />
@@ -816,7 +871,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
             {/* Student behavior options */}
             <div className="flex flex-col space-y-2">
               <div className="flex items-center space-x-1.5 text-slate-500">
-                <Settings2 size={13} />
+                <GearSix size={13} />
                 <p className="text-xs font-semibold">{t('dashboard.assignments.editor.task_editor.code.student_behavior_label')}</p>
               </div>
               <div className="flex flex-col space-y-1.5">
@@ -835,7 +890,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                   onChange={(v) => setContents((prev) => ({ ...prev, show_test_details_on_fail: v }))}
                 />
                 <CodeOptionToggle
-                  icon={<EyeOff size={13} />}
+                  icon={<EyeSlash size={13} />}
                   label={t('dashboard.assignments.editor.task_editor.code.show_hidden_count_label')}
                   description={t('dashboard.assignments.editor.task_editor.code.show_hidden_count_description')}
                   checked={contents.show_hidden_test_count !== false}
@@ -848,13 +903,14 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                   checked={contents.require_passing_to_submit === true}
                   onChange={(v) => setContents((prev) => ({ ...prev, require_passing_to_submit: v }))}
                 />
-                <CodeOptionToggle
-                  icon={<BookOpen size={13} />}
-                  label={t('dashboard.assignments.editor.task_editor.code.show_solution_label')}
-                  description={t('dashboard.assignments.editor.task_editor.code.show_solution_description')}
-                  checked={contents.show_solution_after_submit === true}
-                  onChange={(v) => setContents((prev) => ({ ...prev, show_solution_after_submit: v }))}
-                />
+                {/* The "Reveal solution after submit" toggle used to live here.
+                    It was removed because it could never do anything: the API
+                    strips `solution_code` from the task contents for EVERY
+                    student, unconditionally and by design. It only appeared to
+                    work when a teacher previewed the task (teachers get the
+                    unstripped contents), so it misled teachers into believing
+                    learners would see the reference solution. Do not re-add it
+                    without also changing the server-side stripping. */}
               </div>
             </div>
 
@@ -865,7 +921,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                 disabled={isRunning}
                 className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-semibold bg-slate-700 text-white rounded-md hover:bg-slate-800 disabled:opacity-50"
               >
-                {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                {isRunning ? <CircleNotch size={14} className="animate-spin" /> : <Play size={14} />}
                 <span>{isRunning ? 'Running...' : 'Run Tests'}</span>
               </button>
             </div>
@@ -881,7 +937,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
             {/* Language badge */}
             <div className="flex items-center space-x-2">
               <span className="px-2 py-0.5 text-xs font-semibold bg-slate-100 text-slate-600 rounded-full">
-                {selectedLang?.name || 'Unknown'}
+                {selectedLang?.name || t('common.unknown')}
               </span>
               {/* Hidden-test badge only if the task allows showing the count */}
               {hiddenTestCount > 0 && contents.show_hidden_test_count !== false && (
@@ -891,12 +947,17 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
               )}
             </div>
 
-            {/* Code Editor */}
-            <div className={`rounded-md overflow-hidden ${cmClassName}`}>
+            {/* Code Editor, locked once the submission is SUBMITTED/GRADED.
+                Auto-save is switched off at that point (AssignmentBoxUI's
+                `canStudentSave`), so any further typing would be silently lost
+                on reload and would not reach the grader. Mirrors the read-only
+                treatment of the other task types. */}
+            <div dir="ltr" className={`rounded-md overflow-hidden ${cmClassName}`}>
               {cmTheme && (
                 <CodeMirror
                   value={code}
                   onChange={(val) => {
+                    if (!canStudentSave) return
                     interactedRef.current = true
                     setCode(val)
                   }}
@@ -904,10 +965,26 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                   theme={cmTheme}
                   style={cmStyles}
                   height="300px"
+                  readOnly={!canStudentSave}
+                  editable={canStudentSave}
                   basicSetup={{ lineNumbers: true, foldGutter: false }}
                 />
               )}
             </div>
+            {!canStudentSave && (
+              <div className="flex items-center space-x-1.5 text-[10px] text-slate-500 bg-slate-100 rounded-md px-2 py-1 w-fit">
+                <Lock size={11} />
+                <span>
+                  {submissionIsGraded
+                    ? t('dashboard.assignments.editor.task_editor.code.locked_graded_hint', {
+                        defaultValue: 'This submission has been graded; your code is read-only.',
+                      })
+                    : t('dashboard.assignments.editor.task_editor.code.locked_submitted_hint', {
+                        defaultValue: 'You have submitted this assignment; your code is read-only.',
+                      })}
+                </span>
+              </div>
+            )}
             {antiPasteEnabled && (
               <div className="flex items-center space-x-1.5 text-[10px] text-amber-600 bg-amber-50 rounded-md px-2 py-1 w-fit">
                 <span>🔒</span>
@@ -915,7 +992,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
               </div>
             )}
 
-            {/* Run Button — only if the task allows students to run */}
+            {/* Run Button: only if the task allows students to run */}
             {contents.allow_student_run !== false && (
               <div className="flex items-center space-x-2">
                 <button
@@ -923,13 +1000,13 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                   disabled={isRunning}
                   className="flex items-center space-x-1.5 px-3 py-1.5 text-sm font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                  {isRunning ? <CircleNotch size={14} className="animate-spin" /> : <Play size={14} />}
                   <span>{isRunning ? 'Running...' : 'Run Tests'}</span>
                 </button>
               </div>
             )}
 
-            {/* Submission gating notice — when the teacher requires passing
+            {/* Submission gating notice: when the teacher requires passing
                 all visible tests before save. */}
             {submissionGatedByPassing && !allVisiblePassing && (
               <div className="flex items-center space-x-1.5 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 w-fit">
@@ -938,48 +1015,25 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
               </div>
             )}
 
-            {/* Results */}
+            {/* Results: hidden tests are never run client-side, so they are
+                listed as "not shown" rather than counted as failures. */}
             {showResults && (
               <TestResultsPanel
                 results={results}
                 testCases={contents.test_cases}
                 view="student"
                 showDetailsOnFail={contents.show_test_details_on_fail !== false}
+                maskedTestCases={contents.test_cases.filter(
+                  (tc) => tc.hidden && !results.some((r) => r.id === tc.id)
+                )}
+                showMaskedCount={contents.show_hidden_test_count !== false}
               />
             )}
 
-            {/* Reference solution — revealed after a saved submission when
-                the teacher chose to show it. */}
-            {contents.show_solution_after_submit === true &&
-              contents.solution_code &&
-              userSubmissions && (
-                <div className="flex flex-col space-y-1">
-                  <button
-                    onClick={() => setShowSolution(!showSolution)}
-                    className="flex items-center space-x-1 text-xs font-semibold text-slate-600 hover:text-slate-800 w-fit"
-                  >
-                    {showSolution ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                    <BookOpen size={13} />
-                    <span>{t('dashboard.assignments.editor.task_editor.code.reference_solution_label')}</span>
-                  </button>
-                  {showSolution && (
-                    <div className={`rounded-md overflow-hidden ${cmClassName}`}>
-                      {cmTheme && (
-                        <CodeMirror
-                          value={contents.solution_code}
-                          extensions={cmExtensions}
-                          theme={cmTheme}
-                          style={cmStyles}
-                          height="220px"
-                          readOnly
-                          editable={false}
-                          basicSetup={{ lineNumbers: true, foldGutter: false }}
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+            {/* The student-side "reference solution" panel used to live here.
+                It was removed together with its teacher toggle: `solution_code`
+                is stripped server-side for every student, so the panel could
+                never render for a learner. */}
           </>
         )}
 
@@ -989,17 +1043,17 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
             {/* Language badge */}
             <div className="flex items-center space-x-2">
               <span className="px-2 py-0.5 text-xs font-semibold bg-slate-100 text-slate-600 rounded-full">
-                {selectedLang?.name || 'Unknown'}
+                {selectedLang?.name || t('common.unknown')}
               </span>
               <span className="px-2 py-0.5 text-xs font-semibold bg-blue-100 text-blue-700 rounded-full">
-                {contents.grading_mode === 'binary' ? 'Binary' : contents.grading_mode === 'custom_weights' ? 'Custom Weights' : 'Equal Weight'}
+                {contents.grading_mode === 'binary' ? t('dashboard.assignments.editor.task_editor.code_object.binary') : contents.grading_mode === 'custom_weights' ? t('dashboard.assignments.editor.task_editor.code_object.custom_weights') : t('dashboard.assignments.editor.task_editor.code_object.equal_weight')}
               </span>
             </div>
 
             {/* Student's Code (read-only) */}
             <div className="flex flex-col space-y-1">
-              <label className="text-xs font-semibold text-slate-500">Student&apos;s Code</label>
-              <div className={`rounded-md overflow-hidden ${cmClassName}`}>
+              <label className="text-xs font-semibold text-slate-500">{t('dashboard.assignments.editor.task_editor.code_object.student_code')}</label>
+              <div dir="ltr" className={`rounded-md overflow-hidden ${cmClassName}`}>
                 {cmTheme && (
                   <CodeMirror
                     value={code}
@@ -1022,11 +1076,11 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
                   onClick={() => setShowSolution(!showSolution)}
                   className="flex items-center space-x-1 text-xs font-semibold text-slate-500 hover:text-slate-700"
                 >
-                  {showSolution ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <span>Reference Solution</span>
+                  {showSolution ? <CaretDown size={14} /> : <CaretRight size={14} className="rtl:rotate-180" />}
+                  <span>{t('dashboard.assignments.editor.task_editor.code_object.reference_solution')}</span>
                 </button>
                 {showSolution && (
-                  <div className={`rounded-md overflow-hidden ${cmClassName}`}>
+                  <div dir="ltr" className={`rounded-md overflow-hidden ${cmClassName}`}>
                     {cmTheme && (
                       <CodeMirror
                         value={contents.solution_code}
@@ -1047,8 +1101,8 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
             {/* Run & Grade */}
             {isRunning && (
               <div className="flex items-center space-x-2 text-sm text-slate-500">
-                <Loader2 size={14} className="animate-spin" />
-                <span>Running tests...</span>
+                <CircleNotch size={14} className="animate-spin" />
+                <span>{t('dashboard.assignments.editor.task_editor.code_object.running_tests')}</span>
               </div>
             )}
 
@@ -1066,20 +1120,29 @@ function TestResultsPanel({
   testCases,
   view,
   showDetailsOnFail = true,
+  maskedTestCases = [],
+  showMaskedCount = true,
 }: {
   results: CodeTestResult[]
   testCases: CodeTestCase[]
   view: 'student' | 'grading'
   showDetailsOnFail?: boolean
+  // Test cases that were NOT run client-side (hidden ones, whose stdin /
+  // expected output the API withholds from students). They are rendered as
+  // masked/unknown rows so a learner doesn't read them as failures.
+  maskedTestCases?: CodeTestCase[]
+  showMaskedCount?: boolean
 }) {
+  const { t } = useTranslation()
   const passedCount = results.filter((r) => r.passed).length
   const totalCount = results.length
+  const maskedShown = showMaskedCount ? maskedTestCases : []
 
   return (
     <div className="flex flex-col space-y-2 p-3 bg-slate-50 rounded-md border border-slate-200">
       <div className="flex items-center justify-between">
         <span className="text-sm font-semibold text-slate-600">
-          Results: {passedCount}/{totalCount} passed
+          {t('dashboard.assignments.editor.task_editor.code_object.results_summary', { passed: passedCount, total: totalCount })}
         </span>
         <span
           className={`px-2 py-0.5 text-xs font-bold rounded-full ${
@@ -1088,7 +1151,11 @@ function TestResultsPanel({
               : 'bg-red-100 text-red-700'
           }`}
         >
-          {passedCount === totalCount ? 'All Passed' : 'Some Failed'}
+          {passedCount === totalCount
+            ? maskedShown.length > 0
+              ? t('dashboard.assignments.editor.task_editor.code_object.visible_passed')
+              : t('dashboard.assignments.editor.task_editor.code_object.all_passed')
+            : t('dashboard.assignments.editor.task_editor.code_object.some_failed')}
         </span>
       </div>
       <div className="flex flex-col space-y-1.5">
@@ -1107,51 +1174,68 @@ function TestResultsPanel({
             >
               <div className="flex items-center space-x-2">
                 {result.passed ? (
-                  <CheckCircle2 size={14} className="text-emerald-600 flex-none" />
+                  <CheckCircle size={14} className="text-emerald-600 flex-none" />
                 ) : (
                   <XCircle size={14} className="text-red-600 flex-none" />
                 )}
                 <span className="font-medium text-slate-700">{result.label}</span>
                 {result.time && (
-                  <span className="text-[10px] text-slate-400 ml-auto">{result.time}s</span>
+                  <span className="text-[10px] text-slate-400 ms-auto">{result.time}s</span>
                 )}
               </div>
               {!result.passed && !isHidden && !detailsSuppressed && (
-                <div className="mt-1.5 pl-6 text-xs space-y-0.5">
+                <div className="mt-1.5 ps-6 text-xs space-y-0.5">
                   {result.expected_stdout !== null && (
                     <div>
-                      <span className="text-slate-400">Expected: </span>
+                      <span className="text-slate-400">{t('dashboard.assignments.editor.task_editor.code_object.expected')} </span>
                       <code className="text-slate-600 bg-white px-1 rounded">{result.expected_stdout}</code>
                     </div>
                   )}
                   {result.actual_stdout !== null && (
                     <div>
-                      <span className="text-slate-400">Got: </span>
+                      <span className="text-slate-400">{t('dashboard.assignments.editor.task_editor.code_object.got')} </span>
                       <code className="text-red-600 bg-white px-1 rounded">{result.actual_stdout}</code>
                     </div>
                   )}
                   {result.stderr && (
                     <div>
-                      <span className="text-slate-400">Error: </span>
+                      <span className="text-slate-400">{t('dashboard.assignments.editor.task_editor.code_object.error')} </span>
                       <code className="text-red-600 bg-white px-1 rounded text-[11px] break-all">{result.stderr}</code>
                     </div>
                   )}
                   {result.compile_output && (
                     <div>
-                      <span className="text-slate-400">Compile: </span>
+                      <span className="text-slate-400">{t('dashboard.assignments.editor.task_editor.code_object.compile')} </span>
                       <code className="text-red-600 bg-white px-1 rounded text-[11px] break-all">{result.compile_output}</code>
                     </div>
                   )}
                 </div>
               )}
               {isHidden && !result.passed && (
-                <div className="mt-1 pl-6 text-xs text-slate-400 italic">
-                  Details hidden — this is a hidden test case
+                <div className="mt-1 ps-6 text-xs text-slate-400 italic">
+                  {t('dashboard.assignments.editor.task_editor.code_object.details_hidden')}
                 </div>
               )}
             </div>
           )
         })}
+        {/* Hidden tests the student can't run: shown as unknown, never as
+            failures. They are executed server-side when the assignment is
+            graded. */}
+        {maskedShown.map((tc) => (
+          <div
+            key={tc.id}
+            className="flex flex-col p-2 rounded-md text-sm bg-slate-100 border border-slate-200"
+          >
+            <div className="flex items-center space-x-2">
+              <EyeSlash size={14} className="text-slate-400 flex-none" />
+              <span className="font-medium text-slate-500">{tc.label}</span>
+            </div>
+            <div className="mt-1 ps-6 text-xs text-slate-400 italic">
+              {t('dashboard.assignments.editor.task_editor.code_object.hidden_test')}
+            </div>
+          </div>
+        ))}
       </div>
     </div>
   )
@@ -1189,7 +1273,7 @@ function CodeOptionToggle({
       >
         <span
           className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
-            checked ? 'translate-x-3.5' : 'translate-x-0.5'
+            checked ? 'translate-x-3.5 rtl:-translate-x-3.5' : 'translate-x-0.5 rtl:-translate-x-0.5'
           }`}
         />
       </button>

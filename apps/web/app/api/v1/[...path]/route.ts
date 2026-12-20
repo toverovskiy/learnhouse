@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getBackendUrl } from '@services/config/config'
+import { getServerBackendUrl } from '@services/config/config'
 
 // Allow large file uploads (videos, SCORM packages up to 5GB) to pass through
 export const maxDuration = 3600 // 60 minutes
@@ -15,7 +15,7 @@ const SKIP_RESPONSE_HEADERS = new Set(['connection', 'keep-alive', 'transfer-enc
 async function proxyToBackend(request: NextRequest): Promise<Response> {
   const path = request.nextUrl.pathname
   const search = request.nextUrl.search
-  const backendUrl = `${getBackendUrl().replace(/\/+$/, '')}${path}${search}`
+  const backendUrl = `${getServerBackendUrl()}${path}${search}`
 
   // Forward all request headers except hop-by-hop ones
   const headers = new Headers()
@@ -40,7 +40,16 @@ async function proxyToBackend(request: NextRequest): Promise<Response> {
       method: request.method,
       headers,
       body,
-      // @ts-ignore — needed for streaming request bodies in Node.js
+      // Pass redirects through to the browser instead of following them here.
+      // Following them server-side broke both callers that rely on a 302:
+      // the magic-link sign-in sets its auth cookies ON the redirect response,
+      // and only the final hop's headers survive, so the user landed signed out;
+      // and media streaming redirects to a presigned storage URL precisely so
+      // the browser fetches bytes directly from object storage (see
+      // _redirect_to_storage). Following it meant proxying every byte through
+      // this server and discarding the redirect's caching headers.
+      redirect: 'manual',
+      // @ts-ignore: needed for streaming request bodies in Node.js
       duplex: 'half',
       signal: controller.signal,
     } as RequestInit)
@@ -57,10 +66,17 @@ async function proxyToBackend(request: NextRequest): Promise<Response> {
       const lkey = key.toLowerCase()
       if (SKIP_RESPONSE_HEADERS.has(lkey)) return
       if (lkey === 'content-length' && wasCompressed) return
+      // Set-Cookie is handled below: forEach collapses repeated headers into a
+      // single comma-joined value, which would merge the access and refresh
+      // cookies into one malformed header and set neither.
+      if (lkey === 'set-cookie') return
       responseHeaders.append(key, value)
     })
+    for (const cookie of backendResponse.headers.getSetCookie?.() ?? []) {
+      responseHeaders.append('set-cookie', cookie)
+    }
 
-    // Stream the response body directly — no buffering
+    // Stream the response body directly, no buffering
     // This preserves SSE streams, file downloads, and binary responses
     return new Response(backendResponse.body, {
       status: backendResponse.status,

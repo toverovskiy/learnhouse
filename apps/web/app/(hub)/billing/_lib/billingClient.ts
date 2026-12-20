@@ -43,6 +43,16 @@ export interface PromoResult {
   currency?: string;
 }
 
+// POST /api/billing/fulfill → { fulfilled, plan? }
+// Redundant automatic upgrade path: called on return from Stripe checkout so the
+// org upgrades even if the webhook is delayed or misconfigured. Idempotent.
+export function billingFulfill(body: {
+  sessionId: string;
+  orgId: number | string;
+}): Promise<{ fulfilled: boolean; plan?: string; reason?: string }> {
+  return postJson("/api/billing/fulfill", body);
+}
+
 // POST /api/billing/checkout → { id, url }
 export function billingCheckout(body: {
   plan: PlanId;
@@ -97,7 +107,56 @@ export async function fetchSubscription(
   return res.json();
 }
 
-// GET /api/billing/prices → { plans, packs, limits }
+export interface InvoiceLine {
+  description: string;
+  amount: number;
+  currency: string;
+  kind: "overage" | "plan" | "other";
+}
+
+export interface UpcomingInvoice {
+  amountDue: number;
+  currency: string;
+  nextPaymentAttempt?: number;
+  periodEnd?: number;
+  lines: InvoiceLine[];
+}
+
+export interface PastInvoice {
+  id: string;
+  number?: string;
+  created: number;
+  amountPaid: number;
+  amountDue: number;
+  currency: string;
+  status: string;
+  hostedInvoiceUrl?: string;
+  invoicePdf?: string;
+}
+
+// GET /api/billing/upcoming?orgId=… → next-invoice preview | null
+export async function fetchUpcomingInvoice(
+  orgId: number | string,
+): Promise<UpcomingInvoice | null> {
+  const res = await fetch(
+    `/api/billing/upcoming?orgId=${encodeURIComponent(String(orgId))}`,
+  );
+  if (!res.ok) return null;
+  return res.json();
+}
+
+// GET /api/billing/invoices?orgId=… → recent invoices, newest first
+export async function fetchInvoices(
+  orgId: number | string,
+): Promise<PastInvoice[]> {
+  const res = await fetch(
+    `/api/billing/invoices?orgId=${encodeURIComponent(String(orgId))}`,
+  );
+  if (!res.ok) return [];
+  return res.json();
+}
+
+// GET /api/billing/prices → { plans, packs, limits, region }: plans on sale only.
 export async function fetchPrices(): Promise<PricesResponse | null> {
   const res = await fetch("/api/billing/prices");
   if (!res.ok) return null;

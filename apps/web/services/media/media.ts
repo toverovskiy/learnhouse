@@ -1,4 +1,4 @@
-import { getBackendUrl, getConfig } from '@services/config/config'
+import { getBackendUrl, getConfig, isOnCustomDomain } from '@services/config/config'
 
 function getMediaUrl() {
   const raw = getConfig('NEXT_PUBLIC_LEARNHOUSE_MEDIA_URL') || getBackendUrl();
@@ -7,7 +7,24 @@ function getMediaUrl() {
   return raw.endsWith('/') ? raw : `${raw}/`;
 }
 
+/**
+ * True when every id a media path needs is present. While the org (or a
+ * course/activity) is still loading its uuid is '' or undefined, and building
+ * a URL anyway yields `content/orgs//courses/...`, which 404s. Callers check
+ * this first and show their placeholder instead.
+ */
+export function hasMediaIds(...ids: unknown[]): boolean {
+  return ids.every((id) =>
+    typeof id === 'string' ? id !== '' && id !== 'undefined' && id !== 'null' : id != null
+  )
+}
+
 function getApiUrl() {
+  // On a custom domain the session cookie belongs to that host and is
+  // SameSite=Lax, so a stream request sent straight to the backend arrives
+  // without it and private media answers 401. Stay same-origin and go through
+  // the /api/v1 proxy, like getAPIUrl() does for every other call.
+  if (isOnCustomDomain()) return '/';
   // Normalize so URL building is correct whether or not the configured backend
   // URL carries a trailing slash (otherwise we'd get "...ioapi/v1/...").
   const base = getBackendUrl();
@@ -19,9 +36,9 @@ function getApiUrl() {
  * Uses the optimized streaming endpoint with proper Range request support.
  */
 export function getActivityVideoStreamUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
   filename: string
 ) {
   return `${getApiUrl()}api/v1/stream/video/${orgUUID}/${courseUUID}/${activityUUID}/${filename}`
@@ -33,9 +50,9 @@ export function getActivityVideoStreamUrl(
  * presigned to R2, so hls.js streams segments directly from object storage.
  */
 export function getActivityHlsMasterUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined
 ) {
   return `${getApiUrl()}api/v1/stream/hls/${orgUUID}/${courseUUID}/${activityUUID}/master.m3u8`
 }
@@ -45,9 +62,9 @@ export function getActivityHlsMasterUrl(
  * this to a presigned R2 URL; it's loaded as a CSS background image (no CORS).
  */
 export function getActivityHlsThumbnailsUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
   spritePath: string
 ) {
   return `${getApiUrl()}api/v1/stream/hls/${orgUUID}/${courseUUID}/${activityUUID}/${spritePath}`
@@ -58,9 +75,9 @@ export function getActivityHlsThumbnailsUrl(
  * by the API after an RBAC check (same access as the video).
  */
 export function getActivityCaptionUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
   lang: string
 ) {
   return `${getApiUrl()}api/v1/stream/captions/${orgUUID}/${courseUUID}/${activityUUID}/${lang}.vtt`
@@ -71,10 +88,10 @@ export function getActivityCaptionUrl(
  * Uses the optimized streaming endpoint with proper Range request support.
  */
 export function getVideoBlockStreamUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
-  blockUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
+  blockUUID: string | null | undefined,
   filename: string
 ) {
   return `${getApiUrl()}api/v1/stream/block/${orgUUID}/${courseUUID}/${activityUUID}/${blockUUID}/${filename}`
@@ -82,23 +99,23 @@ export function getVideoBlockStreamUrl(
 
 /**
  * HLS master-playlist URL for a video BLOCK (adaptive streaming). The API
- * presigns segment URLs to R2 — same pipeline as activity videos.
+ * presigns segment URLs to R2, the same pipeline as activity videos.
  */
 export function getVideoBlockHlsMasterUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
-  blockUUID: string
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
+  blockUUID: string | null | undefined
 ) {
   return `${getApiUrl()}api/v1/stream/block-hls/${orgUUID}/${courseUUID}/${activityUUID}/${blockUUID}/master.m3u8`
 }
 
 /** URL of a video block's HLS hover-preview sprite sheet. */
 export function getVideoBlockHlsThumbnailsUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
-  blockUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
+  blockUUID: string | null | undefined,
   spritePath: string
 ) {
   return `${getApiUrl()}api/v1/stream/block-hls/${orgUUID}/${courseUUID}/${activityUUID}/${blockUUID}/${spritePath}`
@@ -109,22 +126,35 @@ export function getVideoBlockHlsThumbnailsUrl(
  * Uses the optimized streaming endpoint with proper Range request support.
  */
 export function getAudioBlockStreamUrl(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
-  blockUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
+  blockUUID: string | null | undefined,
   filename: string
 ) {
   return `${getApiUrl()}api/v1/stream/block/audio/${orgUUID}/${courseUUID}/${activityUUID}/${blockUUID}/${filename}`
 }
 
 export function getCourseThumbnailMediaDirectory(
-  orgUUID: string,
-  courseUUID: string,
-  fileId: string
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  fileId: string | null | undefined
 ) {
   let uri = `${getMediaUrl()}content/orgs/${orgUUID}/courses/${courseUUID}/thumbnails/${fileId}`
   return uri
+}
+
+/**
+ * The image an author chose to stand for a video activity (its poster and
+ * card). Public, like course thumbnails.
+ */
+export function getActivityThumbnailMediaDirectory(
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
+  fileId: string | null | undefined
+) {
+  return `${getMediaUrl()}content/orgs/${orgUUID}/courses/${courseUUID}/activities/${activityUUID}/thumbnails/${fileId}`
 }
 
 /**
@@ -144,6 +174,14 @@ export function getFolderThumbnailMediaDirectory(
   return uri
 }
 
+export function getPathThumbnailMediaDirectory(
+  orgUUID: string,
+  pathUUID: string,
+  fileId: string
+) {
+  return `${getMediaUrl()}content/orgs/${orgUUID}/paths/${pathUUID}/thumbnails/${fileId}`
+}
+
 export function getBoardThumbnailMediaDirectory(
   orgUUID: string,
   boardUUID: string,
@@ -151,6 +189,14 @@ export function getBoardThumbnailMediaDirectory(
 ) {
   let uri = `${getMediaUrl()}content/orgs/${orgUUID}/boards/${boardUUID}/thumbnails/${fileId}`
   return uri
+}
+
+export function getBoardMediaDirectory(
+  orgUUID: string,
+  boardUUID: string,
+  fileId: string
+) {
+  return `${getMediaUrl()}content/orgs/${orgUUID}/boards/${boardUUID}/media/${fileId}`
 }
 
 export function getPlaygroundThumbnailMediaDirectory(
@@ -181,10 +227,26 @@ export function getUserAvatarMediaDirectory(userUUID: string, fileId: string) {
   return uri
 }
 
+/**
+ * A video or video-embed block's poster: an uploaded image block stored on
+ * the node. Null until it has a file and the ids to build its URL.
+ */
+export function getBlockPosterUrl(
+  poster: { block_uuid?: string; content?: { file_id?: string; file_format?: string; activity_uuid?: string } } | null | undefined,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined
+): string | null {
+  const content = poster?.content
+  const activity = content?.activity_uuid || activityUUID
+  if (!poster?.block_uuid || !content?.file_id || !orgUUID || !courseUUID || !activity) return null
+  return `${getMediaUrl()}content/orgs/${orgUUID}/courses/${courseUUID}/activities/${activity}/dynamic/blocks/imageBlock/${poster.block_uuid}/${content.file_id}.${content.file_format}`
+}
+
 export function getActivityBlockMediaDirectory(
-  orgUUID: string,
-  courseId: string,
-  activityId: string,
+  orgUUID: string | null | undefined,
+  courseId: string | null | undefined,
+  activityId: string | null | undefined,
   blockId: any,
   fileId: any,
   type: string
@@ -220,6 +282,20 @@ export function getTaskRefFileDir(
   return uri
 }
 
+// The assignment-level model answer ("corrigé") document. Mirrors the task
+// reference-file layout but hangs off the assignment, matching
+// `upload_solution_file` on the API side.
+export function getAssignmentSolutionFileDir(
+  orgUUID: string,
+  courseUUID: string,
+  activityUUID: string,
+  assignmentUUID: string,
+  fileID: string
+) {
+  let uri = `${getMediaUrl()}content/orgs/${orgUUID}/courses/${courseUUID}/activities/${activityUUID}/assignments/${assignmentUUID}/solution/${fileID}`
+  return uri
+}
+
 export function getTaskFileSubmissionDir(
   orgUUID: string,
   courseUUID: string,
@@ -233,9 +309,9 @@ export function getTaskFileSubmissionDir(
 }
 
 export function getActivityMediaDirectory(
-  orgUUID: string,
-  courseUUID: string,
-  activityUUID: string,
+  orgUUID: string | null | undefined,
+  courseUUID: string | null | undefined,
+  activityUUID: string | null | undefined,
   fileId: string,
   activityType: string
 ) {
@@ -274,6 +350,11 @@ export function getOrgAuthBackgroundMediaDirectory(orgUUID: string, fileId: stri
   return uri
 }
 
+export function getOrgSquareLogoMediaDirectory(orgUUID: string, fileId: string) {
+  let uri = `${getMediaUrl()}content/orgs/${orgUUID}/square_logos/${fileId}`
+  return uri
+}
+
 export function getOrgFaviconMediaDirectory(orgUUID: string, fileId: string) {
   let uri = `${getMediaUrl()}content/orgs/${orgUUID}/favicons/${fileId}`
   return uri
@@ -288,7 +369,7 @@ export function getScormContentUrl(
   courseUUID: string,
   activityUUID: string,
   filePath: string
-): string {
+) {
   // Use local proxy route to serve SCORM content from same origin
   // This is required for the SCORM API to work properly in iframes
   return `/api/scorm/${activityUUID}/content/${filePath}`
@@ -343,4 +424,8 @@ export function getPodcastAudioStreamUrl(
   filename: string
 ) {
   return `${getApiUrl()}api/v1/stream/audio/${orgUUID}/${podcastUUID}/${episodeUUID}/${filename}`
+}
+
+export function getLiveRecordingMediaUrl(contentPath: string) {
+  return `${getMediaUrl()}content/${contentPath}`
 }

@@ -7,6 +7,7 @@ import {
 } from '@components/Contexts/Assignments/AssignmentsTaskContext'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import AssignmentBoxUI from '@components/Objects/Activities/Assignment/AssignmentBoxUI'
+import { answerInputClass, answerKeyPanelClass, promptTextClass } from '@components/Objects/Activities/Assignment/assignmentUI'
 import {
   getAssignmentTask,
   getAssignmentTaskSubmissionsMe,
@@ -14,10 +15,12 @@ import {
   handleAssignmentTaskSubmission,
   updateAssignmentTask,
 } from '@services/courses/assignments'
-import { CheckCircle2, XCircle } from 'lucide-react'
+import { CheckCircle, XCircle } from '@phosphor-icons/react'
 import React, { useEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import { useTranslation } from 'react-i18next'
+import { useQueryClient } from '@tanstack/react-query'
+import { queryKeys } from '@/lib/query/keys'
 import { applyManualGrade } from './applyManualGrade'
 
 type NumberAnswerContents = {
@@ -57,6 +60,20 @@ function normalizeContents(raw: any): NumberAnswerContents {
   }
 }
 
+// Did the answer key actually reach the client?
+//
+// The API strips `correct_value` from the task payload whenever the student
+// isn't allowed to see it yet, notably while retry attempts remain (see
+// _student_may_see_answer_key; max_retries=0 means unlimited, so it never
+// reveals). The client can't re-derive that rule (it has no attempt_number
+// here), so `showCorrectAnswers` can be true while the key is absent. In that
+// state normalizeContents defaults correct_value to 0 and the reveal panel
+// would confidently claim "Accepted range: 0 ± tolerance" to a learner who
+// answered correctly. Capture presence from the RAW payload, before defaults.
+function hasAnswerKey(raw: any): boolean {
+  return typeof raw?.correct_value === 'number' && Number.isFinite(raw.correct_value)
+}
+
 function TaskNumberAnswerObject({
   view,
   assignmentTaskUUID,
@@ -69,17 +86,28 @@ function TaskNumberAnswerObject({
   const assignmentTaskState = useAssignmentsTask() as any
   const assignmentTaskStateHook = useAssignmentsTaskDispatch() as any
   const assignment = useAssignments() as any
+  const queryClient = useQueryClient()
   // Same reveal gate as the other task types: teacher must opt in, and the
   // submission must already be GRADED before any correct-answer hint appears.
   const assignmentSubmission = useAssignmentSubmission() as any
   const submissionIsGraded = Array.isArray(assignmentSubmission)
     && assignmentSubmission.length > 0
     && assignmentSubmission[0].submission_status === 'GRADED'
+  // Handed in (SUBMITTED) or graded: answers can no longer be saved, so
+  // they can't be edited either; typing would only look like it worked.
+  const answersLocked = submissionIsGraded || (Array.isArray(assignmentSubmission)
+    && assignmentSubmission.length > 0
+    && assignmentSubmission[0].submission_status === 'SUBMITTED');
   const showCorrectAnswers = view === 'student'
     && submissionIsGraded
     && !!assignment?.assignment_object?.show_correct_answers
 
   const [contents, setContents] = useState<NumberAnswerContents>(DEFAULT_CONTENTS)
+  // Tracks whether the server actually sent the answer key (see hasAnswerKey).
+  const [answerKeyPresent, setAnswerKeyPresent] = useState(false)
+  // The server applies a third reveal condition the client can't reproduce, so
+  // the opt-in gate alone isn't enough; only reveal when the key is really here.
+  const revealAnswerKey = showCorrectAnswers && answerKeyPresent
   const [studentAnswer, setStudentAnswer] = useState<string>('')
   const [initialAnswer, setInitialAnswer] = useState<string>('')
   // Tracks whether the student has typed in the input; once true, we stop
@@ -96,8 +124,10 @@ function TaskNumberAnswerObject({
     if (view === 'teacher' && assignmentTaskState?.assignmentTask?.contents) {
       const c = assignmentTaskState.assignmentTask.contents
       if (c.prompt !== undefined || c.correct_value !== undefined) {
-        // eslint-disable-next-line react-hooks/set-state-in-effect
+        /* eslint-disable react-hooks/set-state-in-effect */
         setContents(normalizeContents(c))
+        setAnswerKeyPresent(hasAnswerKey(c))
+        /* eslint-enable react-hooks/set-state-in-effect */
       }
     }
   }, [view, assignmentTaskState])
@@ -110,12 +140,12 @@ function TaskNumberAnswerObject({
       setAssignmentTaskOutsideProvider(res.data)
       if (res.data.contents) {
         setContents(normalizeContents(res.data.contents))
+        setAnswerKeyPresent(hasAnswerKey(res.data.contents))
       }
     }
   }
 
   async function loadOwnSubmission() {
-    if (interactedRef.current) return
     if (!assignmentTaskUUID) return
     const res = await getAssignmentTaskSubmissionsMe(
       assignmentTaskUUID,
@@ -124,9 +154,18 @@ function TaskNumberAnswerObject({
     )
     if (res.success && res.data) {
       setUserSubmissions(res.data)
-      const saved = res.data.task_submission?.answer ?? ''
-      setStudentAnswer(String(saved))
-      setInitialAnswer(String(saved))
+      const saved = String(res.data.task_submission?.answer ?? '')
+      // The interaction guard has to be checked HERE, after the await, not
+      // before it. If the learner starts typing during the round trip, a
+      // pre-await check still lets the late response overwrite their text AND
+      // reset the dirty baseline, so auto-save never fires and the answer is
+      // silently lost at submit time. Always adopt the submission row + the
+      // saved baseline (a save must target the right row, and the baseline is
+      // what makes the draft look dirty), but keep their in-progress text.
+      setInitialAnswer(saved)
+      if (!interactedRef.current) {
+        setStudentAnswer(saved)
+      }
     }
   }
 
@@ -179,7 +218,7 @@ function TaskNumberAnswerObject({
   // --- SAVE PROGRESS (student) ---
   // Matches the QUIZ / FORM pattern: persist the draft answer only. Grading
   // is done server-side via _server_verified_task_grade when the assignment
-  // is finalized — either by the auto-grade path on submission or by the
+  // is finalized, either by the auto-grade path on submission or by the
   // teacher clicking "Set final grade". Keeping the client out of the
   // grading loop also means DevTools tampering can't inflate the score.
   async function submitFC(opts?: { silent?: boolean }) {
@@ -202,6 +241,16 @@ function TaskNumberAnswerObject({
     if (res.success) {
       setUserSubmissions(res.data)
       setInitialAnswer(studentAnswer)
+      // Keep the shared batch task-submissions cache in step with what we just
+      // persisted. It has a 60s staleTime, so without this a remount re-hydrates
+      // the page-load snapshot and overwrites answers the learner already saved.
+      // Patching (rather than invalidating) avoids a refetch on every ~1s
+      // silent auto-save.
+      const taskUUID = assignmentTaskUUID
+      queryClient.setQueryData(
+        queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+        (prev: any) => (prev ? { ...prev, [taskUUID]: res.data } : prev)
+      )
       if (!opts?.silent) toast.success(t('dashboard.assignments.editor.toasts.task_saved'))
       return true
     } else {
@@ -239,7 +288,7 @@ function TaskNumberAnswerObject({
 
   return (
     <AssignmentBoxUI
-      type="form"
+      type="number"
       view={view}
       saveFC={saveFC}
       submitFC={submitFC}
@@ -359,34 +408,37 @@ function TaskNumberAnswerObject({
         )}
 
         {/* === STUDENT VIEW === */}
-        {/* Saving is just persisting a draft — no Correct/Incorrect feedback
+        {/* Saving is just persisting a draft, so there is no Correct/Incorrect feedback
             here. The student sees their grade after the whole assignment is
             graded (visible in the activity header badge). */}
         {view === 'student' && (
           <>
             {contents.prompt && (
-              <p className="text-sm text-slate-700 whitespace-pre-wrap">{contents.prompt}</p>
+              <p className={promptTextClass}>{contents.prompt}</p>
             )}
-            <div className="flex items-center space-x-2">
+            <div className="relative w-full md:max-w-[260px]">
               <input
                 type="text"
                 inputMode="decimal"
                 value={studentAnswer}
-                onChange={(e) => { if (!submissionIsGraded) { interactedRef.current = true; setStudentAnswer(e.target.value) } }}
-                readOnly={submissionIsGraded}
+                onChange={(e) => { if (!answersLocked) { interactedRef.current = true; setStudentAnswer(e.target.value) } }}
+                readOnly={answersLocked}
                 placeholder={t(
                   'dashboard.assignments.editor.task_editor.number_answer.your_answer_placeholder'
                 )}
-                className="w-full max-w-[200px] px-3 py-2 text-sm border-2 border-gray-200 rounded-md bg-white focus:border-blue-400 focus:ring-2 focus:ring-blue-200 outline-none font-mono"
+                className={`${answerInputClass} tabular-nums ${contents.unit ? 'pe-14' : ''}`}
               />
               {contents.unit && (
-                <span className="text-sm font-medium text-slate-500">{contents.unit}</span>
+                <span className="pointer-events-none absolute inset-y-0 end-4 flex items-center text-sm font-medium text-neutral-400">{contents.unit}</span>
               )}
             </div>
-            {showCorrectAnswers && (
-              <div className="flex flex-col space-y-1.5 p-3 rounded-md bg-emerald-50 border border-emerald-200">
+            {/* No answer-key panel at all when the key was withheld; the
+                learner still sees their own answer and their score. A
+                fabricated "Accepted range: 0" would be worse than nothing. */}
+            {revealAnswerKey && (
+              <div className={answerKeyPanelClass}>
                 <div className="flex items-center space-x-1.5 text-xs font-semibold text-emerald-700">
-                  <CheckCircle2 size={13} />
+                  <CheckCircle size={13} />
                   <span>{t('dashboard.assignments.editor.task_editor.number_answer.accepted_range_label')}</span>
                 </div>
                 <div className="text-sm font-mono text-emerald-800">{acceptedRange}</div>
@@ -412,7 +464,7 @@ function TaskNumberAnswerObject({
                 {studentAnswer ? (
                   <>
                     {studentAnswer}
-                    {contents.unit && <span className="text-slate-500 ml-1.5 font-sans">{contents.unit}</span>}
+                    {contents.unit && <span className="text-slate-500 ms-1.5 font-sans">{contents.unit}</span>}
                   </>
                 ) : (
                   <span className="text-gray-400 italic font-sans">
@@ -436,7 +488,7 @@ function TaskNumberAnswerObject({
                   : 'bg-rose-50 text-rose-700 border border-rose-200'
               }`}
             >
-              {gradedPassed ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+              {gradedPassed ? <CheckCircle size={14} /> : <XCircle size={14} />}
               <span>
                 {gradedPassed
                   ? t('dashboard.assignments.editor.task_editor.number_answer.correct')

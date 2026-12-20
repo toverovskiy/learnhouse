@@ -1,53 +1,59 @@
 [project]
 description = "Learnhouse Backend"
 name = "learnhouse-api"
-version = "1.3.2"
-requires-python = ">=3.14.6,<3.14.7"
+version = "2.0.0"
+requires-python = ">=3.14.7,<3.14.8"
 authors = [
     {name = "Badr B. (swve)"}
 ]
 dependencies = [
-    "boto3==1.43.51",
-    "botocore==1.43.51",
-    "faker==40.31.0",
-    "fastapi==0.139.2",
-    "httpx==0.28.1",
-    "google-genai==2.12.1",
-    "pydantic-ai-slim[openai,anthropic,google,mistral]==2.12.0",
-    "pwdlib[argon2]==0.3.0",
-    "psycopg2-binary==2.9.12",
-    "asyncpg==0.31.0",
+    "boto3==1.44.20",
+    "faker==40.69.0",
+    "fastapi==0.165.2",
+    "httpx==0.29.0",
+    "google-genai==2.34.0",
+    "pydantic-ai-slim[openai,anthropic,google,mistral]==2.79.0",
+    "pwdlib[argon2]==0.4.2",
+    "psycopg2-binary==2.9.13",
+    "asyncpg==0.32.0",
+    "psycopg[binary]==3.3.10",
     "aiosqlite==0.22.1",
-    "pydantic[email]==2.13.4",
-    "pytest==9.1.1",
+    "pydantic[email]==2.14.4",
+    "pytest==9.2.0",
     "pytest-cov==7.1.0",
-    "python-dotenv==1.2.2",
-    "python-multipart==0.0.32",
-    "pyyaml==6.0.3",
-    "redis==8.0.1",
+    "python-dotenv==1.2.4",
+    "python-multipart==0.0.34",
+    "pyyaml==6.0.4",
+    "redis==8.2.0",
     "requests==2.34.2",
-    "resend==2.34.0",
-    "sqlmodel==0.0.39",
-    "tiktoken==0.13.0",
-    "uvicorn==0.51.0",
-    "typer==0.27.0",
-    "alembic==1.18.5",
-    "alembic-postgresql-enum==1.10.0",
-    "sqlalchemy-utils==0.42.1",
-    "stripe==15.3.1",
-    "cryptography==49.0.0",
-    "pyjwt[crypto]==2.13.0",
+    "resend==2.57.0",
+    "sqlmodel==0.0.44",
+    "tiktoken==0.14.0",
+    "uvicorn==0.56.0",
+    "typer==0.29.3",
+    "alembic==1.20.1",
+    "alembic-postgresql-enum==1.11.1",
+    "sqlalchemy-utils==0.43.0",
+    "stripe==17.0.0",
+    "cryptography==50.0.2",
+    "pyjwt[crypto]==2.15.1",
+    "pyotp==2.12.4",
     "beautifulsoup4==4.15.0",
-    "pytest-asyncio==1.4.0",
-    "sentry-sdk[fastapi]==2.66.0",
-    "protobuf==7.35.1",
-    "workos==9.1.0",
-    "dnspython==2.8.0",
+    "pillow==13.0.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-xdist==3.8.0",
+    "sentry-sdk[fastapi]==2.77.0",
+    "protobuf==7.36.2",
+    "workos==10.9.0",
+    "dnspython==2.9.2",
     "defusedxml==0.7.1",
-    "llama-index-core==0.14.23",
-    "pgvector==0.5.0",
-    "pypdf==6.14.2",
-    "regex>=2026.1.15",
+    "pgvector==0.5.1",
+    "pypdf==7.3.1",
+    "regex==2026.12.6",
+    "mcp==2.3.0",
+    "fakeredis==2.41.0",
+    "mailchecker==6.0.21",
+    "pycrdt==0.14.13",
 ]
 
 [tool.ruff]
@@ -59,6 +65,7 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "asyncio: mark test as async",
     "ollama: live test that requires a local Ollama server (opt-in; skipped if unreachable)",
+    "atlas_eval: live Atlas eval against a running API and the real model (opt-in: ATLAS_EVALS=1)",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",
@@ -79,7 +86,7 @@ omit = [
 ]
 
 [tool.coverage.report]
-fail_under = 25
+fail_under = 100
 show_missing = true
 exclude_lines = [
     "pragma: no cover",

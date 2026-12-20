@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from src.services.orgs import cache as cache_module
 from src.services.orgs.cache import (
+    _INSTANCE_INFO_KEY,
     get_cached_org_config,
     invalidate_org_config_cache,
     set_cached_org_config,
@@ -160,7 +161,26 @@ class TestInstanceInfoCache:
         with patch("src.services.orgs.cache.get_redis_client", return_value=r):
             set_cached_instance_info({"version": "2.0"})
         r.setex.assert_called_once_with(
-            "org_cache:instance_info",
+            _INSTANCE_INFO_KEY,
             cache_module.CACHE_TTL_INSTANCE_INFO,
             json.dumps({"version": "2.0"}),
         )
+
+
+# ---------------------------------------------------------------------------
+# Oversized entries
+# ---------------------------------------------------------------------------
+
+
+def test_large_org_entries_are_logged(caplog):
+    r = _mock_redis()
+    big = {"config": {"image": "x" * (cache_module.LARGE_ENTRY_BYTES + 1)}}
+    with patch.object(cache_module, "get_redis_client", return_value=r):
+        with caplog.at_level("WARNING", logger=cache_module.__name__):
+            set_cached_org_config(7, big)
+            set_cached_org_by_slug("big-org", big)
+            set_cached_org_config(8, {"config": {}})
+    warned = [rec.getMessage() for rec in caplog.records]
+    assert len(warned) == 2
+    assert "org_cache:config:7" in warned[0] and "org_cache:slug:big-org" in warned[1]
+    assert r.setex.call_count == 3  # still cached

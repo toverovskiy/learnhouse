@@ -25,6 +25,7 @@ from src.db.courses.blocks import Block, BlockTypeEnum
 from src.db.courses.chapters import Chapter
 from src.db.courses.chapter_activities import ChapterActivity
 from src.db.courses.course_chapters import CourseChapter
+from src.db.organization_config import OrganizationConfig
 from src.db.resource_authors import (
     ResourceAuthor,
     ResourceAuthorshipEnum,
@@ -33,6 +34,7 @@ from src.db.resource_authors import (
 from src.db.users import APITokenUser, AnonymousUser
 from src.security.rbac import AccessAction, AccessContext
 from src.services.courses.courses import (
+    _strip_course_from_landing,
     clone_course,
     create_course,
     delete_course,
@@ -233,7 +235,7 @@ class TestGetCourseMeta:
             creation_date=str(datetime.now()),
             update_date=str(datetime.now()),
         )
-        fake_rows = [(course, None, None, org)]
+        fake_rows = [(course, None, None, org, False)]
         execute_result = MagicMock()
         execute_result.all.return_value = fake_rows
         fake_db = MagicMock()
@@ -334,7 +336,7 @@ class TestGetCoursesOrgslug:
         self, db, org, course, admin_user, mock_request, bypass_rbac
     ):
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=False
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=False
         ):
             result = await get_courses_orgslug(
                 mock_request, admin_user, "test-org", db
@@ -358,7 +360,7 @@ class TestGetCoursesOrgslug:
         self, db, other_org, admin_user, mock_request
     ):
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=False
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=False
         ):
             result = await get_courses_orgslug(
                 mock_request, admin_user, other_org.slug, db
@@ -399,7 +401,7 @@ class TestGetCoursesOrgslug:
         await _make_course(db, org, id=3, name="Course Three", course_uuid="course_3")
 
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=False
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=False
         ):
             result = await get_courses_orgslug(
                 mock_request, admin_user, "test-org", db, page=1, limit=2
@@ -422,7 +424,7 @@ class TestGetCoursesOrgslug:
         )
 
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=False
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=False
         ):
             result = await get_courses_orgslug(
                 mock_request,
@@ -437,21 +439,21 @@ class TestGetCoursesOrgslug:
         assert "course_draft" in uuids
 
     @pytest.mark.asyncio
-    async def test_get_courses_orgslug_include_unpublished_for_superadmin(
+    async def test_get_courses_orgslug_include_unpublished_for_backoffice(
         self, db, org, course, admin_user, mock_request, bypass_rbac
     ):
         await _make_course(
             db,
             org,
             id=13,
-            name="Superadmin Draft",
-            course_uuid="course_superadmin_draft",
+            name="Backoffice Draft",
+            course_uuid="course_backoffice_draft",
             public=False,
             published=False,
         )
 
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=True
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=True
         ):
             result = await get_courses_orgslug(
                 mock_request,
@@ -462,7 +464,7 @@ class TestGetCoursesOrgslug:
             )
 
         uuids = [c.course_uuid for c in result]
-        assert "course_superadmin_draft" in uuids
+        assert "course_backoffice_draft" in uuids
 
     @pytest.mark.asyncio
     async def test_get_courses_orgslug_groups_multiple_authors(
@@ -491,7 +493,7 @@ class TestGetCoursesOrgslug:
         await db.commit()
 
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=False
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=False
         ):
             result = await get_courses_orgslug(
                 mock_request, admin_user, "test-org", db
@@ -529,13 +531,13 @@ class TestGetCoursesCountOrgslug:
         assert count == 1
 
     @pytest.mark.asyncio
-    async def test_get_courses_count_orgslug_superadmin_counts_all(
+    async def test_get_courses_count_orgslug_backoffice_counts_all(
         self, db, org, course, admin_user, mock_request, bypass_rbac
     ):
         await _make_course(db, org, id=21, name="Hidden", course_uuid="course_hidden", public=False, published=False)
 
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=True
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=True
         ):
             count = await get_courses_count_orgslug(
                 mock_request, admin_user, "test-org", db
@@ -577,6 +579,167 @@ class TestDeleteCourse:
         remaining = await db.get(Course, 1)
         assert remaining is None
 
+    @staticmethod
+    def _landing(*course_uuids):
+        return {
+            "enabled": True,
+            "sections": [
+                {"type": "hero", "title": "Welcome"},
+                {"type": "featured-courses", "title": "Featured", "courses": list(course_uuids)},
+            ],
+        }
+
+    async def _delete_with_config(self, db, mock_request, admin_user, config):
+        db.add(OrganizationConfig(org_id=1, config=config))
+        await db.commit()
+        with patch(
+            "src.services.courses.courses.decrease_feature_usage"
+        ), patch(
+            "src.services.courses.courses.delete_storage_directory",
+            create=True,
+        ):
+            result = await delete_course(mock_request, "course_test", admin_user, db)
+        assert result == {"detail": "Course deleted"}
+        org_config = (
+            await db.execute(select(OrganizationConfig).where(OrganizationConfig.org_id == 1))
+        ).scalars().first()
+        await db.refresh(org_config)
+        return org_config.config
+
+    @pytest.mark.asyncio
+    async def test_delete_course_removes_it_from_v2_landing(
+        self, db, org, course, admin_user, mock_request, bypass_rbac, bypass_webhooks
+    ):
+        config = await self._delete_with_config(
+            db, mock_request, admin_user,
+            {
+                "config_version": "2.0",
+                "customization": {"landing": self._landing("course_test", "course_other")},
+            },
+        )
+
+        sections = config["customization"]["landing"]["sections"]
+        assert sections[1]["courses"] == ["course_other"]
+        assert sections[0] == {"type": "hero", "title": "Welcome"}
+
+    @pytest.mark.asyncio
+    async def test_delete_course_removes_it_from_v1_landing(
+        self, db, org, course, admin_user, mock_request, bypass_rbac, bypass_webhooks
+    ):
+        config = await self._delete_with_config(
+            db, mock_request, admin_user,
+            {"config_version": "1.4", "landing": self._landing("course_test")},
+        )
+
+        assert config["landing"]["sections"][1]["courses"] == []
+
+    @pytest.mark.asyncio
+    async def test_delete_course_leaves_unrelated_landing_untouched(
+        self, db, org, course, admin_user, mock_request, bypass_rbac, bypass_webhooks
+    ):
+        original = {
+            "config_version": "2.0",
+            "customization": {"landing": self._landing("course_other")},
+        }
+        config = await self._delete_with_config(db, mock_request, admin_user, original)
+
+        assert config == original
+
+    @pytest.mark.asyncio
+    async def test_delete_course_survives_landing_cleanup_failure(
+        self, db, org, course, admin_user, mock_request, bypass_rbac, bypass_webhooks
+    ):
+        with patch(
+            "src.services.courses.courses.decrease_feature_usage"
+        ), patch(
+            "src.services.courses.courses.delete_storage_directory",
+            create=True,
+        ), patch(
+            "src.services.courses.courses._remove_course_from_org_landing",
+            new=AsyncMock(side_effect=RuntimeError("boom")),
+        ):
+            result = await delete_course(mock_request, "course_test", admin_user, db)
+
+        assert result == {"detail": "Course deleted"}
+        assert await db.get(Course, 1) is None
+
+    def test_strip_course_from_landing_tolerates_malformed_landing(self):
+        assert _strip_course_from_landing({}, "course_test") is False
+        assert _strip_course_from_landing({"sections": "nope"}, "course_test") is False
+        assert _strip_course_from_landing(
+            {"sections": [None, {"type": "featured-courses", "courses": None}]}, "course_test"
+        ) is False
+
+    async def _contributor_delete(self, db, course, user, mock_request, *, admin=False, role=False,
+                                  authorship=ResourceAuthorshipEnum.CONTRIBUTOR):
+        db.add(
+            ResourceAuthor(
+                resource_uuid=course.course_uuid,
+                user_id=user.id,
+                authorship=authorship,
+                authorship_status=ResourceAuthorshipStatusEnum.ACTIVE,
+                creation_date=str(datetime.now()),
+                update_date=str(datetime.now()),
+            )
+        )
+        await db.commit()
+        mod = "src.services.courses.courses"
+        with patch(f"{mod}.check_resource_access", new_callable=AsyncMock), \
+             patch(f"{mod}.authorization_verify_based_on_org_admin_status", new=AsyncMock(return_value=admin)), \
+             patch(f"{mod}.authorization_verify_based_on_roles", new=AsyncMock(return_value=role)) as roles, \
+             patch(f"{mod}.decrease_feature_usage"), \
+             patch(f"{mod}.delete_storage_directory", create=True):
+            try:
+                return await delete_course(mock_request, course.course_uuid, user, db), roles
+            except HTTPException as exc:
+                return exc, roles
+
+    @pytest.mark.asyncio
+    async def test_contributor_cannot_delete_the_course(
+        self, db, org, course, regular_user, mock_request, bypass_webhooks
+    ):
+        result, roles = await self._contributor_delete(db, course, regular_user, mock_request)
+        assert isinstance(result, HTTPException) and result.status_code == 403
+        assert "Contributors can't delete a course" in result.detail
+        # Only the role's general right counts, not the "own" right authorship gives.
+        assert roles.await_args.kwargs == {"ignore_authorship": True}
+        assert await db.get(Course, course.id) is not None
+
+    @pytest.mark.asyncio
+    async def test_contributor_who_is_org_admin_can_delete(
+        self, db, org, course, regular_user, mock_request, bypass_webhooks
+    ):
+        result, _ = await self._contributor_delete(db, course, regular_user, mock_request, admin=True)
+        assert result == {"detail": "Course deleted"}
+
+    @pytest.mark.asyncio
+    async def test_contributor_with_a_general_delete_role_can_delete(
+        self, db, org, course, regular_user, mock_request, bypass_webhooks
+    ):
+        result, _ = await self._contributor_delete(db, course, regular_user, mock_request, role=True)
+        assert result == {"detail": "Course deleted"}
+
+    @pytest.mark.asyncio
+    async def test_course_maintainer_can_delete(
+        self, db, org, course, regular_user, mock_request, bypass_webhooks
+    ):
+        result, roles = await self._contributor_delete(
+            db, course, regular_user, mock_request, authorship=ResourceAuthorshipEnum.MAINTAINER
+        )
+        assert result == {"detail": "Course deleted"}
+        roles.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_api_token_delete_skips_the_contributor_check(self, db, org, course, mock_request):
+        from src.services.courses.courses import _refuse_contributor_course_delete
+
+        token = APITokenUser(
+            id=-1, user_uuid="apitoken_x", username="token", org_id=org.id, rights={}, token_name="t", created_by_user_id=1,
+        )
+        with patch("src.services.courses.courses.select") as select_mock:
+            await _refuse_contributor_course_delete(mock_request, db, token, course.course_uuid)
+        select_mock.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_delete_course_not_found(
         self, db, org, admin_user, mock_request, bypass_rbac, bypass_webhooks
@@ -605,7 +768,9 @@ class TestCourseMutationsAndRights:
         ) as mock_upload, patch(
             "src.services.courses.courses.dispatch_webhooks",
             new_callable=AsyncMock,
-        ):
+        ), patch(
+            "src.services.courses.courses.track", new_callable=AsyncMock
+        ) as mock_track:
             created = await create_course(
                 mock_request,
                 org.id,
@@ -625,6 +790,12 @@ class TestCourseMutationsAndRights:
         assert created.thumbnail_video == ""
         assert created.thumbnail_type == ThumbnailType.IMAGE
         mock_upload.assert_not_called()
+        mock_track.assert_awaited_once_with(
+            event_name="course_created",
+            org_id=org.id,
+            user_id=admin_user.id,
+            properties={"course_uuid": created.course_uuid, "source": "manual"},
+        )
 
     @pytest.mark.asyncio
     async def test_create_course_and_get_user_courses(
@@ -660,7 +831,7 @@ class TestCourseMutationsAndRights:
             )
 
         # Query as the owner: a user may see their own unpublished courses, while
-        # other non-superadmin users only see the author's published+public ones.
+        # other non-backoffice users only see the author's published+public ones.
         user_courses = await get_user_courses(
             mock_request, admin_user, admin_user.id, db
         )
@@ -848,7 +1019,9 @@ class TestCourseMutationsAndRights:
         ), patch(
             "src.services.courses.courses.dispatch_webhooks",
             new_callable=AsyncMock,
-        ) as mock_webhooks:
+        ) as mock_webhooks, patch(
+            "src.services.courses.courses.track", new_callable=AsyncMock
+        ) as mock_track:
             updated = await update_course(
                 mock_request,
                 CourseUpdate(published=True),
@@ -859,6 +1032,12 @@ class TestCourseMutationsAndRights:
 
         assert updated.published is True
         mock_webhooks.assert_awaited_once()
+        mock_track.assert_awaited_once_with(
+            event_name="course_published",
+            org_id=course.org_id,
+            user_id=admin_user.id,
+            properties={"course_uuid": course.course_uuid, "published": True},
+        )
 
     @pytest.mark.asyncio
     async def test_get_course_user_rights_variants(
@@ -1108,7 +1287,9 @@ class TestCourseMutationsAndRights:
             "src.services.courses.courses._copy_storage_directory"
         ) as mock_copy_dir, patch(
             "os.makedirs"
-        ):
+        ), patch(
+            "src.services.courses.courses.track", new_callable=AsyncMock
+        ) as mock_track:
             cloned = await clone_course(
                 mock_request,
                 course.course_uuid,
@@ -1136,7 +1317,16 @@ class TestCourseMutationsAndRights:
         assert cloned_course.course_uuid == cloned.course_uuid
         assert mock_copy_file.call_count >= 3
         mock_delete_file.assert_called_once()
-        mock_copy_dir.assert_called_once()
+        # The activity folder, then the video block's HLS renditions.
+        assert mock_copy_dir.call_count == 2
+        assert mock_copy_dir.call_args_list[1].args[0].endswith("/videoBlock/block_old/hls")
+        # API token clones are attributed to the token's creator.
+        mock_track.assert_awaited_once_with(
+            event_name="course_created",
+            org_id=course.org_id,
+            user_id=regular_user.id,
+            properties={"course_uuid": cloned.course_uuid, "source": "clone"},
+        )
 
     @pytest.mark.asyncio
     async def test_clone_course_missing_course_and_org_failures(
@@ -1198,6 +1388,9 @@ class TestCourseMutationsAndRights:
     ):
         with patch(
             "src.services.courses.courses.check_resource_access",
+            new_callable=AsyncMock,
+        ), patch(
+            "src.services.courses.courses.require_org_create_permission",
             new_callable=AsyncMock,
         ), patch(
             "src.services.courses.courses.check_limits_with_usage"
@@ -1362,6 +1555,249 @@ class TestCourseMutationsAndRights:
         assert mock_delete_file.call_count >= 2
 
 
+    @pytest.mark.asyncio
+    async def test_clone_course_rewrites_media_references_in_activity_content(
+        self, db, org, course, admin_user, mock_request
+    ):
+        """The editor document embeds block uuid, file id and activity uuid of
+        every image; the copy must point all three at the copied file."""
+        chapter = Chapter(
+            name="Clone Chapter 3",
+            description="",
+            thumbnail_image="",
+            org_id=org.id,
+            course_id=course.id,
+            chapter_uuid="chapter_clone_3",
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+        db.add(chapter)
+        await db.commit()
+        await db.refresh(chapter)
+        db.add(
+            CourseChapter(
+                order=1,
+                course_id=course.id,
+                chapter_id=chapter.id,
+                org_id=org.id,
+                creation_date=str(datetime.now()),
+                update_date=str(datetime.now()),
+            )
+        )
+
+        editor_doc = {
+            "type": "doc",
+            "content": [
+                {
+                    "type": "blockImage",
+                    "attrs": {
+                        "blockObject": {
+                            "block_uuid": "block_img_old",
+                            "content": {
+                                "activity_uuid": "activity_clone_3",
+                                "file_id": "block_file_old",
+                                "file_format": "png",
+                            },
+                        }
+                    },
+                },
+                {"type": "paragraph", "content": [{"type": "text", "text": "block_file_old is mentioned"}]},
+            ],
+        }
+        activity = Activity(
+            name="Clone Activity 3",
+            activity_type=ActivityTypeEnum.TYPE_DYNAMIC,
+            activity_sub_type=ActivitySubTypeEnum.SUBTYPE_DYNAMIC_PAGE,
+            content=editor_doc,
+            details={},
+            published=True,
+            org_id=org.id,
+            course_id=course.id,
+            activity_uuid="activity_clone_3",
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+        db.add(activity)
+        await db.commit()
+        await db.refresh(activity)
+        db.add(
+            ChapterActivity(
+                order=1,
+                chapter_id=chapter.id,
+                activity_id=activity.id,
+                course_id=course.id,
+                org_id=org.id,
+                creation_date=str(datetime.now()),
+                update_date=str(datetime.now()),
+            )
+        )
+        db.add(
+            Block(
+                block_type=BlockTypeEnum.BLOCK_IMAGE,
+                content={"activity_uuid": "activity_clone_3", "file_id": "block_file_old", "file_format": "png"},
+                org_id=org.id,
+                course_id=course.id,
+                chapter_id=chapter.id,
+                activity_id=activity.id,
+                block_uuid="block_img_old",
+                creation_date=str(datetime.now()),
+                update_date=str(datetime.now()),
+            )
+        )
+        await db.commit()
+
+        with patch(
+            "src.services.courses.courses.check_resource_access",
+            new_callable=AsyncMock,
+        ), patch(
+            "src.services.courses.courses.check_limits_with_usage"
+        ), patch(
+            "src.services.courses.courses.increase_feature_usage"
+        ), patch(
+            "src.services.courses.transfer.storage_utils.is_s3_enabled",
+            return_value=False,
+        ), patch(
+            "src.services.courses.transfer.storage_utils.file_exists",
+            return_value=False,
+        ), patch(
+            "src.services.courses.transfer.storage_utils.list_directory",
+            return_value=["block_file_old.png"],
+        ), patch(
+            "src.services.courses.courses._copy_storage_file"
+        ) as mock_copy_file, patch(
+            "src.services.courses.courses._delete_storage_file"
+        ), patch(
+            "src.services.courses.courses._copy_storage_directory"
+        ), patch(
+            "os.makedirs"
+        ):
+            cloned = await clone_course(
+                mock_request,
+                course.course_uuid,
+                admin_user,
+                db,
+            )
+
+        new_activity = (await db.execute(
+            select(Activity).where(Activity.course_id == cloned.id)
+        )).scalars().first()
+        new_block = (await db.execute(
+            select(Block).where(Block.activity_id == new_activity.id)
+        )).scalars().first()
+
+        assert new_activity is not None and new_block is not None
+        assert new_activity.activity_uuid != "activity_clone_3"
+        assert new_block.block_uuid != "block_img_old"
+        assert new_block.content["file_id"] != "block_file_old"
+
+        image_attrs = new_activity.content["content"][0]["attrs"]["blockObject"]
+        assert image_attrs["block_uuid"] == new_block.block_uuid
+        assert image_attrs["content"]["file_id"] == new_block.content["file_id"]
+        assert image_attrs["content"]["activity_uuid"] == new_activity.activity_uuid
+        # Only exact identifier values are rewritten, prose is left alone.
+        assert new_activity.content["content"][1]["content"][0]["text"] == "block_file_old is mentioned"
+
+        # The file landed under the new block folder with the new file id.
+        destinations = [call.args[1] for call in mock_copy_file.call_args_list]
+        expected_suffix = (
+            f"/activities/{new_activity.activity_uuid}/dynamic/blocks/imageBlock/"
+            f"{new_block.block_uuid}/{new_block.content['file_id']}.png"
+        )
+        assert any(dst.endswith(expected_suffix) for dst in destinations), destinations
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "block_type,folder",
+        [(BlockTypeEnum.BLOCK_AUDIO, "audioBlock"), (BlockTypeEnum.BLOCK_VIDEO, "videoBlock")],
+    )
+    async def test_clone_course_moves_audio_and_video_block_media(
+        self, db, org, course, admin_user, mock_request, block_type, folder
+    ):
+        chapter = Chapter(
+            name="Media Chapter", description="", thumbnail_image="", org_id=org.id,
+            course_id=course.id, chapter_uuid=f"chapter_media_{folder}",
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        )
+        db.add(chapter)
+        await db.commit()
+        await db.refresh(chapter)
+        db.add(CourseChapter(
+            order=1, course_id=course.id, chapter_id=chapter.id, org_id=org.id,
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        ))
+        activity = Activity(
+            name="Media Activity", activity_type=ActivityTypeEnum.TYPE_DYNAMIC,
+            activity_sub_type=ActivitySubTypeEnum.SUBTYPE_DYNAMIC_PAGE,
+            content={"type": "doc", "content": []}, details={}, published=True,
+            org_id=org.id, course_id=course.id, activity_uuid=f"activity_media_{folder}",
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        )
+        db.add(activity)
+        await db.commit()
+        await db.refresh(activity)
+        db.add(ChapterActivity(
+            order=1, chapter_id=chapter.id, activity_id=activity.id, course_id=course.id,
+            org_id=org.id, creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        ))
+        db.add(Block(
+            block_type=block_type,
+            content={"file_id": "block_media_old", "file_format": "mp3"},
+            org_id=org.id, course_id=course.id, chapter_id=chapter.id, activity_id=activity.id,
+            block_uuid="block_media_old",
+            creation_date=str(datetime.now()), update_date=str(datetime.now()),
+        ))
+        await db.commit()
+
+        with patch(
+            "src.services.courses.courses.check_resource_access", new_callable=AsyncMock,
+        ), patch("src.services.courses.courses.check_limits_with_usage"), patch(
+            "src.services.courses.courses.increase_feature_usage"
+        ), patch(
+            "src.services.courses.transfer.storage_utils.is_s3_enabled", return_value=False,
+        ), patch(
+            "src.services.courses.transfer.storage_utils.file_exists", return_value=False,
+        ), patch(
+            "src.services.courses.transfer.storage_utils.list_directory",
+            # Extra files around the block's own file must not take its place.
+            return_value=["block_extra_a.vtt", "block_media_old.mp3", "block_extra_b.vtt"],
+        ), patch(
+            "src.services.courses.courses._copy_storage_file"
+        ) as mock_copy_file, patch(
+            "src.services.courses.courses._delete_storage_file"
+        ), patch(
+            "src.services.courses.courses._copy_storage_directory"
+        ) as mock_copy_dir, patch(
+            "src.services.courses.courses._delete_storage_directory"
+        ) as mock_delete_dir, patch("os.makedirs"):
+            cloned = await clone_course(mock_request, course.course_uuid, admin_user, db)
+
+        new_activity = (await db.execute(
+            select(Activity).where(Activity.course_id == cloned.id)
+        )).scalars().first()
+        new_block = (await db.execute(
+            select(Block).where(Block.activity_id == new_activity.id)
+        )).scalars().first()
+        block_dir = f"/activities/{new_activity.activity_uuid}/dynamic/blocks/{folder}/{new_block.block_uuid}"
+
+        destinations = [c.args[1] for c in mock_copy_file.call_args_list]
+        assert any(d.endswith(f"{block_dir}/{new_block.content['file_id']}.mp3") for d in destinations), destinations
+        assert len(destinations) == 3
+
+        hls_copies = [c.args for c in mock_copy_dir.call_args_list if c.args[0].endswith("/hls")]
+        if folder == "videoBlock":
+            assert len(hls_copies) == 1
+            assert hls_copies[0][0].endswith("/videoBlock/block_media_old/hls")
+            assert hls_copies[0][1].endswith(f"{block_dir}/hls")
+        else:
+            assert hls_copies == []
+        # What's left under the old block id in the copy is cleaned up.
+        mock_delete_dir.assert_called_once()
+        assert mock_delete_dir.call_args.args[0].endswith(
+            f"/activities/{new_activity.activity_uuid}/dynamic/blocks/{folder}/block_media_old"
+        )
+
+
 class TestSearchCourses:
     """Tests for search_courses()."""
 
@@ -1427,7 +1863,7 @@ class TestSearchCourses:
         await db.commit()
 
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=False
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=False
         ):
             result = await search_courses(
                 mock_request, regular_user, "test-org", "Draft Searchable", db
@@ -1437,11 +1873,11 @@ class TestSearchCourses:
         assert "course_draft_search" in uuids
 
     @pytest.mark.asyncio
-    async def test_search_courses_superadmin_uses_unbounded_branch(
+    async def test_search_courses_backoffice_uses_unbounded_branch(
         self, db, org, course, admin_user, mock_request
     ):
         with patch(
-            "src.services.courses.courses.is_user_superadmin", return_value=True
+            "src.services.courses.courses.is_user_backoffice_staff", return_value=True
         ):
             result = await search_courses(
                 mock_request, admin_user, "test-org", "Test", db, limit=500
@@ -1665,6 +2101,9 @@ class TestGetUserCoursesAndRights:
         assert maintainer_rights["permissions"]["manage_access"] is True
         assert contributor_rights["ownership"]["is_contributor"] is True
         assert contributor_rights["permissions"]["update"] is True
+        # Contributors edit the course but can't delete it; maintainers can.
+        assert contributor_rights["permissions"]["delete"] is False
+        assert maintainer_rights["permissions"]["delete"] is True
 
     @pytest.mark.asyncio
     async def test_get_course_user_rights_not_found(
@@ -1717,6 +2156,15 @@ class TestGetUserCoursesAndRights:
             _copy_storage_directory("srcdir", "dstdir")
 
         mock_copytree.assert_called_once_with("srcdir", "dstdir", dirs_exist_ok=True)
+
+        with patch(
+            "src.services.courses.transfer.storage_utils.delete_storage_directory"
+        ) as mock_delete_dir:
+            from src.services.courses.courses import _delete_storage_directory
+
+            _delete_storage_directory("somedir")
+
+        mock_delete_dir.assert_called_once_with("somedir")
 
         class _FakePaginator:
             def paginate(self, Bucket, Prefix):  # noqa: N803
@@ -1843,7 +2291,7 @@ class TestGetUserCoursesAndRights:
 
         uuid_map = {"old-uuid": "new-uuid", "another-old": "another-new"}
 
-        # List at top level — exercises the list branch (line 1064)
+        # List at top level, which exercises the list branch (line 1064)
         result = _replace_uuids_in_content(["old-uuid", "keep-me", "another-old"], uuid_map)
         assert result == ["new-uuid", "keep-me", "another-new"]
 
