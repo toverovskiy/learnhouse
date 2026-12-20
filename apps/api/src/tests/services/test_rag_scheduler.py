@@ -144,14 +144,18 @@ class TestSweep:
         activity = await _page(session, org, course, chapter, 10)
         await pipeline.run_course(course.id)
         indexed = (await session.execute(select(CourseEmbedding.update_date).where(CourseEmbedding.activity_id == 10))).scalars().first()
+        course_indexed = (await session.execute(select(CourseEmbedding.update_date).where(
+            CourseEmbedding.course_id == course.id, CourseEmbedding.activity_id.is_(None)
+        ))).scalars().first()
 
         # Same moment written as isoformat(): not newer, so not stale.
         activity.update_date = indexed.replace(" ", "T")
         session.add(activity)
         await session.commit()
         # Stamping the activity also moves its course's date; put that back so
-        # only the activity's comparison is under test.
-        await session.execute(update(Course).where(Course.id == course.id).values(update_date=indexed))
+        # only the activity's comparison is under test. The two refs can be
+        # indexed in different seconds.
+        await session.execute(update(Course).where(Course.id == course.id).values(update_date=course_indexed))
         await session.commit()
         assert (await scheduler.sweep(session)).queued == 0
 

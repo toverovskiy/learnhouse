@@ -39,6 +39,8 @@ permissions:
 jobs:
   build:
     name: Build, Test & Pack
+    # Official npm packages are published only from the upstream repository.
+    if: github.repository == 'learnhouse/learnhouse'
     runs-on: ubuntu-latest
     steps:
       - name: Check the release tag

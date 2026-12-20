@@ -452,6 +452,29 @@ def test_editor_on_legacy_shapes():
 # ─── edit_activity_content ───────────────────────────────────────────────────
 
 
+async def test_edit_preserves_external_video(registry, db, org, admin_user, activity):
+    video = {
+        "type": "blockExternalVideo",
+        "attrs": {
+            "url": "https://example.com/video",
+            "title": "External video",
+            "blockObject": {"block_uuid": "block_test", "content": {"file_id": "cover", "file_format": "png"}},
+            "alignment": "left",
+            "buttonLabel": "Open video",
+            "showButton": True,
+        },
+    }
+    assert d.strict_problems(video, authoring=False) == []
+    assert "cannot be written here" in problems(video)
+    await _set_content(db, activity, {"type": "doc", "content": [video, _p("Before")]})
+
+    ctx = ctx_for(db, org, admin_user)
+    result = await edit(registry, ctx, {"op": "set_text", "path": [1], "text": "After"})
+
+    assert result.status == "executed", result.reason
+    assert (await stored(db)).content["content"] == [video, _p("After")]
+
+
 async def test_edit_errors_an_agent_can_act_on(registry, db, org, admin_user, page):
     ctx = ctx_for(db, org, admin_user)
     cases = [

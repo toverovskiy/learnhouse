@@ -39,6 +39,8 @@ defaults:
 jobs:
   publish:
     name: Build, Test & Publish
+    # Official npm packages are published only from the upstream repository.
+    if: github.repository == 'learnhouse/learnhouse'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
