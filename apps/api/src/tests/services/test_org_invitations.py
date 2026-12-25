@@ -236,6 +236,7 @@ async def test_list_shows_legacy_redis_invitations(world, mock_request, db):
     assert searched["legacy"] == []
     broken = Mock()
     broken.scan_iter.side_effect = RuntimeError("down")
+    broken.delete.side_effect = RuntimeError("down")
     with patch("src.core.redis.get_redis_client", return_value=broken):
         assert service.legacy_records(world.org) == []
         service._drop_legacy(world.org, ["a@test.com"])  # never raises
